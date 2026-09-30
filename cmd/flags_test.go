@@ -1,0 +1,217 @@
+package cmd
+
+import (
+	"image"
+	"testing"
+)
+
+// resetFlags restores every mode-selecting package var to its zero value
+// after a test, since computeNoAction/resolveTarget read the shared
+// package-level flag variables set up by cobra in init().
+func resetFlags(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() {
+		listen = false
+		scan = false
+		execute = ""
+		streaming = false
+		execMode = false
+		ttyMode = false
+		uploadFile = ""
+		recvFile = false
+	})
+}
+
+func TestComputeNoActionAllFlagsSelectAnAction(t *testing.T) {
+	// One test case per mode flag: setting it alone must make computeNoAction
+	// report false. This is a regression test for the bug where --tty was
+	// left out of the noAction check and silently fell through to the TUI.
+	cases := []struct {
+		name string
+		set  func()
+	}{
+		{"listen", func() { listen = true }},
+		{"scan", func() { scan = true }},
+		{"execute", func() { execute = "whoami" }},
+		{"streaming", func() { streaming = true }},
+		{"execMode", func() { execMode = true }},
+		{"ttyMode", func() { ttyMode = true }},
+		{"uploadFile", func() { uploadFile = "file.txt" }},
+		{"recvFile", func() { recvFile = true }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetFlags(t)
+			tc.set()
+			if computeNoAction() {
+				t.Errorf("computeNoAction() = true after setting %s; want false", tc.name)
+			}
+		})
+	}
+}
+
+func TestComputeNoActionTrueWhenNothingSet(t *testing.T) {
+	resetFlags(t)
+	if !computeNoAction() {
+		t.Error("computeNoAction() = false with no mode flags set; want true")
+	}
+}
+
+func TestResolveTarget(t *testing.T) {
+	cases := []struct {
+		name string
+		host string
+		args []string
+		want string
+	}{
+		{"positional arg wins", "fallback.example", []string{"10.0.0.5"}, "10.0.0.5"},
+		{"falls back to --host flag", "fallback.example", nil, "fallback.example"},
+		{"empty when neither set", "", nil, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveTarget(tc.host, tc.args)
+			if got != tc.want {
+				t.Errorf("resolveTarget(%q, %v) = %q, want %q", tc.host, tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseRegionValid(t *testing.T) {
+	cases := []struct {
+		in   string
+		want image.Rectangle
+	}{
+		{"0,0,1280x720", image.Rect(0, 0, 1280, 720)},
+		{"100,50,640x480", image.Rect(100, 50, 740, 530)},
+		// Non-primary monitors can have a negative origin in the virtual
+		// desktop's coordinate space (see screenshot.GetDisplayBounds).
+		{"-1920,0,1920x1080", image.Rect(-1920, 0, 0, 1080)},
+		{" 0 , 0 , 100x100 ", image.Rect(0, 0, 100, 100)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			got, err := parseRegion(tc.in)
+			if err != nil {
+				t.Fatalf("parseRegion(%q): unexpected error: %v", tc.in, err)
+			}
+			if got != tc.want {
+				t.Errorf("parseRegion(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseRegionInvalid(t *testing.T) {
+	cases := []string{
+		"",
+		"0,0",
+		"0,0,0",
+		"a,0,100x100",
+		"0,a,100x100",
+		"0,0,axb",
+		"0,0,100",
+		"0,0,0x100",
+		"0,0,100x0",
+		"0,0,-100x100",
+		"0,0,60000x60000",        // exceeds stream.MaxRegionDim
+		"0,0,100x60000",          // height alone exceeds the max
+		"99999999999,0,100x100",  // origin exceeds maxRegionCoord
+		"0,-99999999999,100x100", // negative origin exceeds maxRegionCoord
+	}
+	for _, in := range cases {
+		t.Run(in, func(t *testing.T) {
+			if _, err := parseRegion(in); err == nil {
+				t.Errorf("parseRegion(%q): expected error, got nil", in)
+			}
+		})
+	}
+}
+
+func TestParseRegionAllowsExactlyMaxDim(t *testing.T) {
+	got, err := parseRegion("0,0,16384x16384")
+	if err != nil {
+		t.Fatalf("parseRegion at exactly MaxRegionDim: unexpected error: %v", err)
+	}
+	want := image.Rect(0, 0, 16384, 16384)
+	if got != want {
+		t.Errorf("parseRegion(0,0,16384x16384) = %v, want %v", got, want)
+	}
+}
+
+func TestPrepareStreamOptionsValid(t *testing.T) {
+	opts, err := prepareStreamOptions(1, "", 50, 3)
+	if err != nil {
+		t.Fatalf("prepareStreamOptions: %v", err)
+	}
+	if opts.Display != 1 || opts.Scale != 50 {
+		t.Errorf("opts = %+v, want Display=1 Scale=50", opts)
+	}
+}
+
+func TestPrepareStreamOptionsRejectsScaleOutOfRange(t *testing.T) {
+	for _, scale := range []int{-1, 101, 1000} {
+		if _, err := prepareStreamOptions(0, "", scale, 3); err == nil {
+			t.Errorf("prepareStreamOptions(scale=%d): expected error, got nil", scale)
+		}
+	}
+}
+
+func TestPrepareStreamOptionsRejectsOutOfRangeDisplay(t *testing.T) {
+	// This is the regression case: a bad --display used to pass every
+	// pre-Start() check and only surface once a client connected, hanging
+	// in a silent retry loop instead of erroring at startup.
+	if _, err := prepareStreamOptions(5, "", 0, 3); err == nil {
+		t.Error("prepareStreamOptions(display=5, activeDisplays=3): expected error, got nil")
+	}
+}
+
+func TestPrepareStreamOptionsRegionSkipsDisplayValidation(t *testing.T) {
+	// --region overrides --display entirely, so an out-of-range --display
+	// alongside a valid --region must not be rejected.
+	opts, err := prepareStreamOptions(99, "0,0,100x100", 0, 1)
+	if err != nil {
+		t.Fatalf("prepareStreamOptions with region set: unexpected error: %v", err)
+	}
+	if opts.Region == nil {
+		t.Fatal("opts.Region = nil, want a parsed rectangle")
+	}
+}
+
+func TestPrepareStreamOptionsInvalidRegionPropagates(t *testing.T) {
+	if _, err := prepareStreamOptions(0, "garbage", 0, 3); err == nil {
+		t.Error("prepareStreamOptions with invalid region: expected error, got nil")
+	}
+}
+
+func TestResolveCaptureOptionsNoRegion(t *testing.T) {
+	opts, err := resolveCaptureOptions(2, "", 50)
+	if err != nil {
+		t.Fatalf("resolveCaptureOptions: %v", err)
+	}
+	if opts.Display != 2 || opts.Scale != 50 || opts.Region != nil {
+		t.Errorf("opts = %+v, want Display=2 Scale=50 Region=nil", opts)
+	}
+}
+
+func TestResolveCaptureOptionsWithRegion(t *testing.T) {
+	opts, err := resolveCaptureOptions(0, "0,0,800x600", 0)
+	if err != nil {
+		t.Fatalf("resolveCaptureOptions: %v", err)
+	}
+	if opts.Region == nil {
+		t.Fatal("opts.Region = nil, want a parsed rectangle")
+	}
+	want := image.Rect(0, 0, 800, 600)
+	if *opts.Region != want {
+		t.Errorf("opts.Region = %v, want %v", *opts.Region, want)
+	}
+}
+
+func TestResolveCaptureOptionsInvalidRegion(t *testing.T) {
+	if _, err := resolveCaptureOptions(0, "not-a-region", 0); err == nil {
+		t.Error("expected error for invalid region, got nil")
+	}
+}

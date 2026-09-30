@@ -363,8 +363,11 @@ func (c *Client) receiveFileInline(conn net.Conn, name string, size uint64) {
 	}
 	defer out.Close()
 
+	// Loop until MsgFileDone regardless of the running byte count — see
+	// recvFile in exec_unix.go for why stopping at received>=size early
+	// leaves the trailing MsgFileDone frame unconsumed on the wire.
 	received := uint64(0)
-	for received < size {
+	for {
 		msgType, payload, err := protocol.ReadPacket(conn)
 		if err != nil {
 			fmt.Println(cliErr.Render(fmt.Sprintf("recv: %v", err)))

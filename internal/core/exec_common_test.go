@@ -1,0 +1,91 @@
+package core
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestParseCDNotACdCommand(t *testing.T) {
+	if _, ok := parseCD("ls -la", "/tmp"); ok {
+		t.Fatal("expected ok=false for a non-cd command")
+	}
+	if _, ok := parseCD("cdthing", "/tmp"); ok {
+		t.Fatal("expected ok=false for a command merely prefixed with cd")
+	}
+}
+
+func TestParseCDBareGoesHome(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory available")
+	}
+	for _, cmd := range []string{"cd", "cd ", "cd ~"} {
+		dir, ok := parseCD(cmd, "/tmp")
+		if !ok {
+			t.Fatalf("parseCD(%q): expected ok=true", cmd)
+		}
+		if dir != home {
+			t.Errorf("parseCD(%q) = %q, want %q", cmd, dir, home)
+		}
+	}
+}
+
+func TestParseCDRelative(t *testing.T) {
+	dir, ok := parseCD("cd sub/dir", "/tmp/base")
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+	want := filepath.Clean("/tmp/base/sub/dir")
+	if dir != want {
+		t.Errorf("parseCD relative = %q, want %q", dir, want)
+	}
+}
+
+func TestParseCDAbsolute(t *testing.T) {
+	dir, ok := parseCD("cd /etc/nginx", "/tmp/base")
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+	if dir != "/etc/nginx" {
+		t.Errorf("parseCD absolute = %q, want /etc/nginx", dir)
+	}
+}
+
+func TestParseCDHomeExpansion(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory available")
+	}
+	dir, ok := parseCD("cd ~/projects", "/tmp")
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+	want := filepath.Clean(filepath.Join(home, "projects"))
+	if dir != want {
+		t.Errorf("parseCD(~/projects) = %q, want %q", dir, want)
+	}
+}
+
+func TestParseCDDotDot(t *testing.T) {
+	dir, ok := parseCD("cd ..", "/tmp/base/sub")
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+	if dir != filepath.Clean("/tmp/base") {
+		t.Errorf("parseCD('cd ..') = %q, want /tmp/base", dir)
+	}
+}
+
+func TestEnvWithCwdSetsPWD(t *testing.T) {
+	env := envWithCwd("/some/dir")
+	found := false
+	for _, e := range env {
+		if e == "PWD=/some/dir" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("envWithCwd did not set PWD=/some/dir, got %v", env)
+	}
+}

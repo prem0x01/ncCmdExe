@@ -3,7 +3,6 @@ package scanner
 import (
 	"fmt"
 	"net"
-	//"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -250,24 +249,38 @@ func (s *Scanner) parsePorts(portRange string) ([]int, error) {
 
 	if strings.Contains(portRange, "-") {
 		parts := strings.Split(portRange, "-")
-		if len(parts) == 2 {
-			start, _ := strconv.Atoi(parts[0])
-			end, _ := strconv.Atoi(parts[1])
-			for i := start; i <= end; i++ {
-				ports = append(ports, i)
-			}
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("invalid port range %q — expected format START-END", portRange)
+		}
+		start, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+		if err != nil {
+			return nil, fmt.Errorf("invalid start port %q: %w", parts[0], err)
+		}
+		end, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err != nil {
+			return nil, fmt.Errorf("invalid end port %q: %w", parts[1], err)
+		}
+		if start > end {
+			return nil, fmt.Errorf("invalid port range %q — start %d is after end %d", portRange, start, end)
+		}
+		for i := start; i <= end; i++ {
+			ports = append(ports, i)
 		}
 	} else if strings.Contains(portRange, ",") {
 		parts := strings.Split(portRange, ",")
 		for _, part := range parts {
-			if port, err := strconv.Atoi(strings.TrimSpace(part)); err == nil {
-				ports = append(ports, port)
+			port, err := strconv.Atoi(strings.TrimSpace(part))
+			if err != nil {
+				return nil, fmt.Errorf("invalid port %q: %w", part, err)
 			}
-		}
-	} else {
-		if port, err := strconv.Atoi(portRange); err == nil {
 			ports = append(ports, port)
 		}
+	} else {
+		port, err := strconv.Atoi(strings.TrimSpace(portRange))
+		if err != nil {
+			return nil, fmt.Errorf("invalid port %q: %w", portRange, err)
+		}
+		ports = append(ports, port)
 	}
 
 	return ports, nil
@@ -457,24 +470,6 @@ func (s *Scanner) detectVersion(host string, port int) string {
 
 	return fmt.Sprintf("(%s)", banner)
 }
-
-/*func (s *Scanner) detectOS(host string) string {
-	os := runtime.GOOS
-    switch os {
-    case "windows":
-        fmt.Println("Windows")
-    case "darwin":
-        fmt.Println("MAC operating system")
-    case "linux":
-        fmt.Println("Linux")
-    default:
-        fmt.Printf("%s.\n", os)
-    }
-
-	return os
-}
-
-*/
 
 func (s *Scanner) detectOS(host string, openPorts []ScanResult) *OSInfo {
 	for _, port := range openPorts {

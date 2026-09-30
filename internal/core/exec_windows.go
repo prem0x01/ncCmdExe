@@ -253,8 +253,11 @@ func recvFile(conn net.Conn, destDir string) (string, error) {
 		return "", err
 	}
 	defer out.Close()
+	// See exec_unix.go's recvFile: must always drain through MsgFileDone,
+	// not stop as soon as the byte count matches, or the trailing frame
+	// desyncs the stream for whatever is read next on this connection.
 	received := uint64(0)
-	for received < size {
+	for {
 		msgType, payload, err := protocol.ReadPacket(conn)
 		if err != nil {
 			return destPath, err
@@ -270,6 +273,9 @@ func recvFile(conn net.Conn, destDir string) (string, error) {
 		}
 	}
 done:
+	if received != size {
+		return destPath, fmt.Errorf("incomplete transfer: got %d bytes, expected %d", received, size)
+	}
 	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
 	return destPath, nil
 }
@@ -281,8 +287,8 @@ func receiveUpload(conn net.Conn, name string, size uint64) {
 		return
 	}
 	defer out.Close()
-	received := uint64(0)
-	for received < size {
+	// See recvFile above: must always drain through MsgFileDone.
+	for {
 		msgType, payload, err := protocol.ReadPacket(conn)
 		if err != nil {
 			return
@@ -290,7 +296,6 @@ func receiveUpload(conn net.Conn, name string, size uint64) {
 		switch msgType {
 		case protocol.MsgFileData:
 			out.Write(payload) //nolint:errcheck
-			received += uint64(len(payload))
 		case protocol.MsgFileDone:
 			goto done
 		}

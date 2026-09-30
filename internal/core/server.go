@@ -43,6 +43,7 @@ type Server struct {
 	streaming   bool // screen stream (--stream)
 	execMode    bool // framed exec REPL (--exec-mode)
 	remoteShell bool // full PTY remote-shell with OS handshake (--tty)
+	captureOpts stream.CaptureOptions
 }
 
 // NewServer creates a configured Server.
@@ -60,6 +61,9 @@ func NewServer(port int, udp bool, execute string, shell bool, keepAlive bool, s
 
 // WithRemoteShell enables the full PTY remote-shell mode.
 func (s *Server) WithRemoteShell(v bool) *Server { s.remoteShell = v; return s }
+
+// WithCapture configures what --stream captures and at what resolution.
+func (s *Server) WithCapture(opts stream.CaptureOptions) *Server { s.captureOpts = opts; return s }
 
 // Start begins listening and blocks until SIGINT/SIGTERM.
 func (s *Server) Start() {
@@ -201,7 +205,7 @@ func (s *Server) streamScreen(ctx context.Context, conn net.Conn) {
 			default:
 			}
 
-			frame, err := stream.CaptureJPEG()
+			frame, err := stream.CaptureJPEG(s.captureOpts)
 			if err != nil {
 				errCount++
 				sleep := time.Duration(float64(50*time.Millisecond) * math.Pow(2, float64(errCount-1)))

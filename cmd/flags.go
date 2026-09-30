@@ -2,13 +2,18 @@ package cmd
 
 import (
 	"fmt"
+	"image"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/prem0x01/ncCmdExe/internal/core"
 	"github.com/prem0x01/ncCmdExe/internal/scanner"
+	"github.com/prem0x01/ncCmdExe/internal/stream"
 	"github.com/prem0x01/ncCmdExe/internal/ui"
+	"github.com/prem0x01/ncCmdExe/pkg/utils"
 	"github.com/spf13/cobra"
 )
 
@@ -33,6 +38,10 @@ var (
 	ttyMode    bool   // full PTY remote shell (server: serve PTY  client: attach with raw terminal)
 	uploadFile string // client: upload this file after connecting
 	recvFile   bool   // client: receive a file from server
+
+	captureDisplay int    // server: --stream — which display index to capture
+	captureRegion  string // server: --stream — absolute region "X,Y,WxH", overrides --display
+	captureScale   int    // server: --stream — percent of native resolution, 0 = no scaling
 )
 
 // ── root command ──────────────────────────────────────────────────────────────
@@ -60,6 +69,9 @@ var rootCmd = &cobra.Command{
   -l -e "cmd"                 Listen — run fixed command on connect (classic -e)
   -l --exec-mode              Listen — interactive exec REPL with file transfer
   -l --stream                 Listen — stream screen to connecting client
+  -l --stream --display 1     Listen — stream a specific monitor
+  -l --stream --region X,Y,WxH   Listen — stream only a screen region
+  -l --stream --scale 50      Listen — downscale streamed frames to 50%
   <host>                      Connect — relay mode
   <host> --exec-mode          Connect — interactive exec REPL
   <host> --exec-mode --upload <file>   Upload a file then drop to REPL
@@ -80,8 +92,7 @@ var rootCmd = &cobra.Command{
 `,
 
 	RunE: func(cmd *cobra.Command, args []string) error {
-		noAction := !listen && !scan && execute == "" && !streaming && !execMode && !ttyMode &&
-			uploadFile == "" && !recvFile
+		noAction := computeNoAction()
 
 		if noAction && len(args) == 0 {
 			runTUI("")
@@ -93,6 +104,110 @@ var rootCmd = &cobra.Command{
 		}
 		return handleActions(args)
 	},
+}
+
+// computeNoAction reports whether none of the mode flags were set, meaning
+// the CLI should fall back to the interactive TUI menu instead of running
+// a direct action. Every flag that selects a mode must be listed here —
+// forgetting one (as happened with --tty) causes that mode's flag to be
+// silently ignored in favor of the TUI.
+func computeNoAction() bool {
+	return !listen && !scan && execute == "" && !streaming && !execMode && !ttyMode &&
+		uploadFile == "" && !recvFile
+}
+
+// resolveTarget picks the connection target: the positional arg takes
+// priority over the --host flag.
+func resolveTarget(host string, args []string) string {
+	if len(args) > 0 {
+		return args[0]
+	}
+	return host
+}
+
+// maxRegionCoord bounds --region's X/Y origin. Combined with
+// stream.MaxRegionDim capping width/height, this keeps x+w and y+h in
+// parseRegion far from any risk of int overflow, regardless of platform
+// int size.
+const maxRegionCoord = 1 << 20
+
+// parseRegion parses the --region flag, format "X,Y,WxH" in absolute
+// virtual-screen pixel coordinates (the same coordinate space
+// screenshot.GetDisplayBounds uses, so a monitor other than the primary
+// can have a negative X/Y origin).
+func parseRegion(s string) (image.Rectangle, error) {
+	parts := strings.Split(s, ",")
+	if len(parts) != 3 {
+		return image.Rectangle{}, fmt.Errorf("invalid region %q — expected format X,Y,WxH (e.g. 0,0,1280x720)", s)
+	}
+	x, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil {
+		return image.Rectangle{}, fmt.Errorf("invalid region X %q: %w", parts[0], err)
+	}
+	y, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil {
+		return image.Rectangle{}, fmt.Errorf("invalid region Y %q: %w", parts[1], err)
+	}
+	if x < -maxRegionCoord || x > maxRegionCoord || y < -maxRegionCoord || y > maxRegionCoord {
+		return image.Rectangle{}, fmt.Errorf("region origin %d,%d out of supported range (±%d)", x, y, maxRegionCoord)
+	}
+	dims := strings.SplitN(strings.TrimSpace(parts[2]), "x", 2)
+	if len(dims) != 2 {
+		return image.Rectangle{}, fmt.Errorf("invalid region size %q — expected WxH (e.g. 1280x720)", parts[2])
+	}
+	w, err := strconv.Atoi(strings.TrimSpace(dims[0]))
+	if err != nil {
+		return image.Rectangle{}, fmt.Errorf("invalid region width %q: %w", dims[0], err)
+	}
+	h, err := strconv.Atoi(strings.TrimSpace(dims[1]))
+	if err != nil {
+		return image.Rectangle{}, fmt.Errorf("invalid region height %q: %w", dims[1], err)
+	}
+	if w <= 0 || h <= 0 {
+		return image.Rectangle{}, fmt.Errorf("region width/height must be positive, got %dx%d", w, h)
+	}
+	if w > stream.MaxRegionDim || h > stream.MaxRegionDim {
+		return image.Rectangle{}, fmt.Errorf("region %dx%d exceeds maximum supported dimension of %dpx", w, h, stream.MaxRegionDim)
+	}
+	return image.Rect(x, y, x+w, y+h), nil
+}
+
+// resolveCaptureOptions builds stream.CaptureOptions from the --display,
+// --region and --scale flags for --stream.
+func resolveCaptureOptions(display int, region string, scale int) (stream.CaptureOptions, error) {
+	opts := stream.CaptureOptions{Display: display, Scale: scale}
+	if region == "" {
+		return opts, nil
+	}
+	rect, err := parseRegion(region)
+	if err != nil {
+		return opts, err
+	}
+	opts.Region = &rect
+	return opts, nil
+}
+
+// prepareStreamOptions validates the --display/--region/--scale flags and
+// builds the CaptureOptions for --stream, all before the server starts
+// listening — a bad --display value used to only surface once a client
+// connected, degrading into a silent, never-resolving retry loop instead
+// of a clean startup error. activeDisplays is injected (rather than calling
+// utils.ActiveDisplayCount() directly) so this is testable without a real
+// display.
+func prepareStreamOptions(display int, region string, scale int, activeDisplays int) (stream.CaptureOptions, error) {
+	if scale < 0 || scale > 100 {
+		return stream.CaptureOptions{}, fmt.Errorf("--scale must be between 1 and 100 (or 0 to disable), got %d", scale)
+	}
+	opts, err := resolveCaptureOptions(display, region, scale)
+	if err != nil {
+		return opts, err
+	}
+	if opts.Region == nil {
+		if err := utils.ValidateDisplay(display, activeDisplays, false); err != nil {
+			return opts, err
+		}
+	}
+	return opts, nil
 }
 
 func init() {
@@ -117,6 +232,9 @@ func init() {
 
 	// Screen streaming
 	f.BoolVar(&streaming, "stream", false, "Stream screen (server) / view stream (client)")
+	f.IntVar(&captureDisplay, "display", 0, "Display index to capture for --stream (0-based; ignored if --region is set)")
+	f.StringVar(&captureRegion, "region", "", "Capture only this absolute region for --stream: X,Y,WxH (e.g. 0,0,1280x720)")
+	f.IntVar(&captureScale, "scale", 0, "Downscale streamed frames to this percent of native resolution (1-100); 0 disables scaling")
 
 	// Remote shell
 	f.BoolVar(&ttyMode, "tty", false, "Remote shell: serve PTY (-l) or attach with raw terminal (client)")
@@ -177,17 +295,22 @@ func runTUI(prefillConnect string) {
 // ── CLI action handler ────────────────────────────────────────────────────────
 
 func handleActions(args []string) error {
-	target := host
-	if len(args) > 0 {
-		target = args[0]
-	}
+	target := resolveTarget(host, args)
 
 	switch {
 	case listen && ttyMode:
 		core.NewServer(port, udp, "", false, keepAlive, false, false).WithRemoteShell(true).Start()
 
 	case listen:
-		core.NewServer(port, udp, execute, shell, keepAlive, streaming, execMode).Start()
+		srv := core.NewServer(port, udp, execute, shell, keepAlive, streaming, execMode)
+		if streaming {
+			opts, err := prepareStreamOptions(captureDisplay, captureRegion, captureScale, utils.ActiveDisplayCount())
+			if err != nil {
+				return err
+			}
+			srv.WithCapture(opts)
+		}
+		srv.Start()
 
 	case scan:
 		sc := scanner.New(scanner.ScannerConfig{
