@@ -215,3 +215,190 @@ func TestSendRecvFileRoundTrip(t *testing.T) {
 		t.Errorf("received content = %q, want %q", got, content)
 	}
 }
+
+// ── security-critical integration tests ──────────────────────────────────────
+
+// TestPathTraversalNeutralizedByExecServer uploads a file whose name contains
+// path traversal ("../../evil.txt") and verifies:
+//   - the server accepts the transfer (the name is sanitized, not outright rejected).
+//   - the content lands at the base name ("evil.txt") in the working directory,
+//     not at the traversal target two levels up.
+func TestPathTraversalNeutralizedByExecServer(t *testing.T) {
+	// Run in a temp dir so "evil.txt" is contained and we can inspect it.
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(orig) }) //nolint:errcheck
+
+	conn := dialExecServer(t)
+
+	content := []byte("EVIL!")
+	hdr := protocol.EncodeFileHeader("../../evil.txt", uint64(len(content)))
+	if err := protocol.SendPacket(conn, protocol.MsgFileHeader, hdr); err != nil {
+		t.Fatalf("send header: %v", err)
+	}
+	if err := protocol.SendPacket(conn, protocol.MsgFileData, content); err != nil {
+		t.Fatalf("send data: %v", err)
+	}
+	if err := protocol.SendPacket(conn, protocol.MsgFileDone, nil); err != nil {
+		t.Fatalf("send done: %v", err)
+	}
+
+	// Server must respond with MsgFileAck (accepted at the sanitized path).
+	conn.SetDeadline(time.Now().Add(5 * time.Second)) //nolint:errcheck
+	for {
+		typ, payload, err := protocol.ReadPacket(conn)
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		if typ == protocol.MsgFileError {
+			t.Fatalf("server rejected: %s", payload)
+		}
+		if typ == protocol.MsgFileAck {
+			break // correct
+		}
+		// MsgCwd or other frame — keep reading.
+	}
+
+	// The file must exist at the sanitised base name in tmp (not outside it).
+	got, err := os.ReadFile(filepath.Join(tmp, "evil.txt"))
+	if err != nil {
+		t.Fatalf("evil.txt not found in sanitised location: %v", err)
+	}
+	if string(got) != string(content) {
+		t.Errorf("content = %q, want %q", got, content)
+	}
+	// No file must exist outside tmp — the traversal target.
+	twoUp := filepath.Join(filepath.Dir(filepath.Dir(tmp)), "evil.txt")
+	if _, err := os.Stat(twoUp); err == nil {
+		os.Remove(twoUp) //nolint:errcheck
+		t.Error("traversal succeeded: evil.txt found at ../../evil.txt relative to tmp")
+	}
+}
+
+// TestReceiveFileBodyOverSendDetected verifies that receiveFileBody rejects a
+// peer that sends more bytes than its declared file size.
+func TestReceiveFileBodyOverSendDetected(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	const declared = uint64(4)
+	go func() {
+		// Peer sends 8 bytes against a declared size of 4.
+		protocol.SendPacket(serverConn, protocol.MsgFileData, []byte("12345678")) //nolint:errcheck
+		protocol.SendPacket(serverConn, protocol.MsgFileDone, nil)                //nolint:errcheck
+		// Drain ack/error.
+		protocol.ReadPacket(serverConn) //nolint:errcheck
+	}()
+
+	var buf strings.Builder
+	_, err := receiveFileBody(&connSource{clientConn}, &buf, declared)
+	if err == nil {
+		t.Error("receiveFileBody: expected error for over-send, got nil")
+	}
+}
+
+// TestReceiveFileBodyUnderSendDetected verifies that receiveFileBody rejects a
+// peer that sends fewer bytes than its declared file size.
+func TestReceiveFileBodyUnderSendDetected(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	const declared = uint64(100)
+	go func() {
+		protocol.SendPacket(serverConn, protocol.MsgFileData, []byte("short")) //nolint:errcheck
+		protocol.SendPacket(serverConn, protocol.MsgFileDone, nil)             //nolint:errcheck
+		protocol.ReadPacket(serverConn)                                        //nolint:errcheck
+	}()
+
+	var buf strings.Builder
+	_, err := receiveFileBody(&connSource{clientConn}, &buf, declared)
+	if err == nil {
+		t.Error("receiveFileBody: expected error for under-send, got nil")
+	}
+}
+
+// TestDashEQuotedArgs verifies that -e respects quoted arguments.
+func TestDashEQuotedArgs(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	s := NewServer(ServerConfig{Mode: ModeExecute, Command: "sh -c 'echo quoted-ok'"})
+	done := make(chan struct{})
+	go func() {
+		s.executeCommand(serverConn, s.execute)
+		close(done)
+	}()
+
+	buf := make([]byte, 256)
+	clientConn.SetDeadline(time.Now().Add(3 * time.Second)) //nolint:errcheck
+	n, err := clientConn.Read(buf)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	output := string(buf[:n])
+	if !strings.Contains(output, "quoted-ok") {
+		t.Errorf("executeCommand quoted: got %q, want it to contain 'quoted-ok'", output)
+	}
+	clientConn.Close()
+	<-done
+}
+
+// TestOnceServerExitsAfterFirstClient verifies that a Server with Once=true
+// does not accept a second connection after the first one closes.
+func TestOnceServerExitsAfterFirstClient(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	s := NewServer(ServerConfig{
+		Port: func() int {
+			_, portStr, _ := net.SplitHostPort(addr)
+			port := 0
+			for _, c := range portStr {
+				port = port*10 + int(c-'0')
+			}
+			return port
+		}(),
+		Mode:    ModeExecute,
+		Command: "echo hi",
+		Once:    true,
+	})
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		s.Start()
+	}()
+
+	// Give the server time to bind.
+	time.Sleep(100 * time.Millisecond)
+
+	// First client: should connect and get output.
+	c1, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("first dial: %v", err)
+	}
+	buf := make([]byte, 64)
+	c1.SetDeadline(time.Now().Add(3 * time.Second)) //nolint:errcheck
+	c1.Read(buf)                                    //nolint:errcheck
+	c1.Close()
+
+	// Server should exit soon after.
+	select {
+	case <-serverDone:
+	case <-time.After(3 * time.Second):
+		t.Error("server did not exit after --once")
+	}
+}

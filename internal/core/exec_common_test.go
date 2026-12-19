@@ -147,7 +147,7 @@ func TestReceiveFileBody(t *testing.T) {
 				protocol.SendPacket(b, protocol.MsgCmdInterrupt, nil) //nolint:errcheck
 			}()
 			var buf bytes.Buffer
-			got, err := receiveFileBody(a, &buf, tc.size)
+			got, err := receiveFileBody(&connSource{a}, &buf, tc.size)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
 			}

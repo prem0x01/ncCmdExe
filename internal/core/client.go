@@ -379,7 +379,7 @@ func (c *Client) receiveFileInline(conn net.Conn, name string, size uint64) {
 	}
 	defer out.Close()
 
-	received, err := receiveFileBody(conn, out, size)
+	received, err := receiveFileBody(&connSource{conn}, out, size)
 	if err != nil {
 		out.Close()
 		os.Remove(dest)

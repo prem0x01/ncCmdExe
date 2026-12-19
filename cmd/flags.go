@@ -324,19 +324,16 @@ func runTUI(prefillConnect string) {
 		"exec-client":         core.ModeExecREPL,
 		"stream-recv":         core.ModeStream,
 	}
+	sec := core.Security{TLS: act.TLS, PSK: act.PSK}
 	if m, ok := srvMode[act.Kind]; ok {
-		// The TUI has no --bind option, so keep its listen-on-all-interfaces behaviour.
-		core.NewServer(core.ServerConfig{Port: act.Port, Mode: m, Security: core.Security{BindAll: true}}).Start()
+		// BindAll keeps "all interfaces" only when the user chose it (or the mode
+		// cannot run commands); otherwise command-running modes stay on loopback.
+		sec.BindAll = act.Network
+		core.NewServer(core.ServerConfig{Port: act.Port, Mode: m, Security: sec}).Start()
 		return
 	}
 	if m, ok := cliMode[act.Kind]; ok {
-		switch act.Kind {
-		case "remote-shell-client":
-			fmt.Printf("Attaching to remote shell on %s:%d …\n", act.Host, act.Port)
-		case "connect":
-			fmt.Printf("Connecting to %s:%d …\n", act.Host, act.Port)
-		}
-		core.NewClient(core.ClientConfig{Host: act.Host, Port: act.Port, Timeout: 5, Mode: m}).Connect()
+		core.NewClient(core.ClientConfig{Host: act.Host, Port: act.Port, Timeout: 5, Mode: m, Security: sec}).Connect()
 	}
 }
 

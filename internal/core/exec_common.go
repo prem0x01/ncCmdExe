@@ -21,6 +21,14 @@ import (
 // incoming. This means interrupt messages are processed even while a command
 // is blocking inside runSingleCommand — the interrupt watcher cancels the
 // command's context, which kills the process group.
+// pkt is a typed packet that the reader goroutine passes through the
+// incoming channel in remoteExecServer. It is package-level so that
+// chanPacketSource can reference its type.
+type pkt struct {
+	typ     uint8
+	payload []byte
+}
+
 func remoteExecServer(conn net.Conn) {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -29,11 +37,6 @@ func remoteExecServer(conn net.Conn) {
 
 	protocol.SendPacket(conn, protocol.MsgCmdReady, []byte("ncCmdExe exec server ready\n")) //nolint:errcheck
 	protocol.SendPacket(conn, protocol.MsgCwd, []byte(cwd))                                 //nolint:errcheck
-
-	type pkt struct {
-		typ     uint8
-		payload []byte
-	}
 
 	incoming := make(chan pkt, 8)
 	interruptCh := make(chan struct{}, 1)
@@ -112,7 +115,11 @@ func remoteExecServer(conn net.Conn) {
 		case protocol.MsgFileHeader:
 			name, size, err := protocol.DecodeFileHeader(m.payload)
 			if err == nil {
-				receiveUpload(conn, name, size)
+				// The reader goroutine already consumed the file data/done
+				// frames from conn into the incoming channel. Use a
+				// chanPacketSource so receiveFileBody reads from the channel
+				// rather than conn directly (which would deadlock).
+				receiveUpload(conn, name, size, &chanPacketSource{ch: incoming})
 			}
 		}
 	}
@@ -253,16 +260,41 @@ func drainFile(conn net.Conn) {
 	}
 }
 
+// packetSource is anything that can yield (msgType, payload, error) triples.
+// net.Conn (via protocol.ReadPacket) and chanPacketSource both satisfy it.
+type packetSource interface {
+	readPacket() (uint8, []byte, error)
+}
+
+// connSource wraps a net.Conn to satisfy packetSource.
+type connSource struct{ c net.Conn }
+
+func (s *connSource) readPacket() (uint8, []byte, error) { return protocol.ReadPacket(s.c) }
+
+// chanPacketSource replays frames that the reader goroutine already read from
+// the connection and queued in the incoming channel. Used for uploads in
+// exec-REPL mode so receiveFileBody does not read directly from conn
+// (which would deadlock because the goroutine already consumed those frames).
+type chanPacketSource struct{ ch <-chan pkt }
+
+func (s *chanPacketSource) readPacket() (uint8, []byte, error) {
+	f, ok := <-s.ch
+	if !ok {
+		return 0, nil, fmt.Errorf("connection closed")
+	}
+	return f.typ, f.payload, nil
+}
+
 // receiveFileBody copies MsgFileData frames into w until MsgFileDone. It never
 // writes more than size bytes: a peer that sends past its declared size fails
 // the transfer, and the remaining frames are still consumed so the stream
 // stays in sync. It also fails when fewer than size bytes arrive. It returns
 // the number of bytes written.
-func receiveFileBody(conn net.Conn, w io.Writer, size uint64) (uint64, error) {
+func receiveFileBody(src packetSource, w io.Writer, size uint64) (uint64, error) {
 	var received uint64
 	var failure error
 	for {
-		typ, payload, err := protocol.ReadPacket(conn)
+		typ, payload, err := src.readPacket()
 		if err != nil {
 			return received, err
 		}
@@ -360,7 +392,7 @@ func recvFile(conn net.Conn, destDir string) (string, error) {
 	}
 	defer out.Close()
 
-	if _, err := receiveFileBody(conn, out, size); err != nil {
+	if _, err := receiveFileBody(&connSource{conn}, out, size); err != nil {
 		out.Close()
 		os.Remove(destPath)
 		return "", err
@@ -369,23 +401,38 @@ func recvFile(conn net.Conn, destDir string) (string, error) {
 	return destPath, nil
 }
 
-// receiveUpload handles an incoming file from the client (already past the header).
-func receiveUpload(conn net.Conn, name string, size uint64) {
+// receiveUpload handles an incoming file from the client (already past the
+// header). src is the frame source for the body — either a connSource (normal
+// file transfer) or a chanPacketSource (exec REPL, where the reader goroutine
+// already buffered the frames into the incoming channel).
+func receiveUpload(conn net.Conn, name string, size uint64, src packetSource) {
 	destPath, err := incomingPath(".", name, size)
 	if err != nil {
-		drainFile(conn)
+		// Drain remaining frames through the same source so the caller's
+		// stream stays in sync.
+		for {
+			typ, _, rerr := src.readPacket()
+			if rerr != nil || typ == protocol.MsgFileDone || typ == protocol.MsgFileError {
+				break
+			}
+		}
 		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
 		return
 	}
 	out, err := os.Create(destPath)
 	if err != nil {
-		drainFile(conn)
+		for {
+			typ, _, rerr := src.readPacket()
+			if rerr != nil || typ == protocol.MsgFileDone || typ == protocol.MsgFileError {
+				break
+			}
+		}
 		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
 		return
 	}
 	defer out.Close()
 
-	if _, err := receiveFileBody(conn, out, size); err != nil {
+	if _, err := receiveFileBody(src, out, size); err != nil {
 		out.Close()
 		os.Remove(destPath)
 		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
