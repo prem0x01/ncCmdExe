@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"image"
 	"os"
@@ -29,7 +30,9 @@ var (
 	scan       bool
 	scanPorts  string
 	scanRange  string
-	version    bool
+	version    bool // service version detection (--version-scan)
+	jsonOut    bool
+	workers    int
 	verbose    bool
 	timeout    int
 	keepAlive  bool
@@ -56,9 +59,13 @@ var (
 
 // ── root command ──────────────────────────────────────────────────────────────
 
+// buildVersion is the release version; set with -ldflags "-X github.com/prem0x01/ncCmdExe/cmd.buildVersion=v1.2.3".
+var buildVersion = "dev"
+
 var rootCmd = &cobra.Command{
-	Use:   "ncCmdExe [host]",
-	Short: "Netcat-style toolkit written in Go",
+	Use:     "ncCmdExe [host]",
+	Version: buildVersion,
+	Short:   "Netcat-style toolkit written in Go",
 	Long: `
                       /$$$$$$                      /$$ /$$$$$$$$
                      /$$__  $$                    | $$| $$_____/
@@ -265,7 +272,9 @@ func init() {
 	f.BoolVarP(&scan, "scan", "S", false, "Enable port scanning")
 	f.StringVar(&scanPorts, "ports", "1-1000", "Ports to scan (e.g. 80,443 or 1-1000)")
 	f.StringVar(&scanRange, "range", "", "IP range to scan (e.g. 192.168.1.1-192.168.1.254)")
-	f.BoolVarP(&version, "version-scan", "v", false, "Service version detection during scan")
+	f.BoolVarP(&version, "version-scan", "V", false, "Service version detection during scan")
+	f.BoolVar(&jsonOut, "json", false, "Scan: print results as JSON on stdout")
+	f.IntVar(&workers, "workers", 100, "Scan: number of concurrent probes")
 	f.BoolVar(&verbose, "verbose", false, "Verbose scan output")
 }
 
@@ -372,6 +381,12 @@ func handleActions(args []string) error {
 	if err != nil {
 		return err
 	}
+	if udp && listen && (mode == core.ModeShell || mode == core.ModeExecREPL || mode == core.ModeTTY || mode == core.ModeStream) {
+		return fmt.Errorf("--udp only supports plain relay (print datagrams) and -e (run a command per datagram); %s needs TCP", mode)
+	}
+	if udp && !listen && mode != core.ModeRelay {
+		return fmt.Errorf("--udp client only supports plain relay; %s needs TCP", mode)
+	}
 	limit, err := parseSize(maxFileStr)
 	if err != nil {
 		return fmt.Errorf("--max-file-size: %w", err)
@@ -397,21 +412,41 @@ func handleActions(args []string) error {
 		core.NewServer(cfg).Start()
 
 	case scan:
+		if workers < 1 {
+			return fmt.Errorf("--workers must be >= 1")
+		}
+		format := ""
+		if jsonOut {
+			format = "json"
+		}
 		sc := scanner.New(scanner.ScannerConfig{
-			Timeout: time.Duration(timeout) * time.Second,
-			Verbose: verbose,
-			Version: version,
+			Timeout:      time.Duration(timeout) * time.Second,
+			Verbose:      verbose,
+			Version:      version,
+			MaxWorkers:   workers,
+			OutputFormat: format,
 		})
-		if scanRange != "" {
-			if _, err := sc.ScanRange(scanRange, scanPorts); err != nil {
+		var out any
+		switch {
+		case scanRange != "":
+			res, err := sc.ScanRange(scanRange, scanPorts)
+			if err != nil {
 				return fmt.Errorf("scan range: %w", err)
 			}
-		} else if target != "" {
-			if _, err := sc.ScanHost(target, scanPorts); err != nil {
+			out = res
+		case target != "":
+			res, err := sc.ScanHost(target, scanPorts)
+			if err != nil {
 				return fmt.Errorf("scan host: %w", err)
 			}
-		} else {
+			out = res
+		default:
 			return fmt.Errorf("scan requires a target host or --range")
+		}
+		if jsonOut {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(out)
 		}
 
 	case target != "":

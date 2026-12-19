@@ -1,12 +1,14 @@
 package scanner
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -82,6 +84,10 @@ func New(config ScannerConfig) *Scanner {
 	}
 	if config.Retries == 0 {
 		config.Retries = 1
+	}
+
+	if config.OutputFormat == "json" {
+		config.Verbose = false // keep stdout clean for the JSON document
 	}
 
 	return &Scanner{
@@ -203,12 +209,16 @@ func (s *Scanner) ScanHost(host, portRange string) (*HostScanResult, error) {
 		hostResult.OS = s.detectOS(host, hostResult.OpenPorts)
 	}
 
-	s.displayResults(hostResult)
+	if s.outputFormat != "json" {
+		s.displayResults(hostResult)
+	}
 	return hostResult, nil
 }
 
 func (s *Scanner) ScanRange(ipRange, portRange string) ([]*HostScanResult, error) {
-	fmt.Println(scanStyle.Render(fmt.Sprintf("Scanning range %s...", ipRange)))
+	if s.outputFormat != "json" {
+		fmt.Println(scanStyle.Render(fmt.Sprintf("Scanning range %s...", ipRange)))
+	}
 
 	ips, err := parseIPRange(ipRange)
 	if err != nil {
@@ -240,8 +250,8 @@ func (s *Scanner) ScanRange(ipRange, portRange string) ([]*HostScanResult, error
 	}
 
 	wg.Wait()
+	sort.Slice(results, func(i, j int) bool { return results[i].Host < results[j].Host })
 	return results, nil
-
 }
 
 func (s *Scanner) parsePorts(portRange string) ([]int, error) {
@@ -300,7 +310,8 @@ func (s *Scanner) scanPorts(host string, ports []int) []ScanResult {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			open, rtt := s.probePort(host, p)
+			state, rtt := s.probePort(host, p)
+			open := state == "open"
 
 			result := ScanResult{
 				Host:         host,
@@ -308,13 +319,13 @@ func (s *Scanner) scanPorts(host string, ports []int) []ScanResult {
 				Protocol:     "tcp",
 				Service:      s.getServiceName(p),
 				Open:         open,
-				State:        "closed",
+				Filtered:     state == "filtered",
+				State:        state,
 				ResponseTime: rtt,
 				Timestamp:    time.Now(),
 			}
 
 			if open {
-				result.State = "open"
 				if s.version {
 					result.Version = s.detectVersion(host, p)
 				}
@@ -330,6 +341,9 @@ func (s *Scanner) scanPorts(host string, ports []int) []ScanResult {
 				if open {
 					stateStyle = openStyle
 					symbol = "✔️"
+				} else if state == "filtered" {
+					stateStyle = warningStyle
+					symbol = "?"
 				}
 				fmt.Printf("%s %d/tcp\n", stateStyle.Render(symbol), p)
 			}
@@ -340,42 +354,63 @@ func (s *Scanner) scanPorts(host string, ports []int) []ScanResult {
 	return results
 }
 
-// probePort dials host:port and returns (open, rtt). rtt is the measured
-// dial latency when the port is open, and the full timeout when it is closed.
-func (s *Scanner) probePort(host string, port int) (open bool, rtt time.Duration) {
+// probePort dials host:port and classifies it: "open" (connected), "closed"
+// (actively refused/reset, so something answered) or "filtered" (timed out or
+// unreachable). rtt is always the measured elapsed time.
+func (s *Scanner) probePort(host string, port int) (state string, rtt time.Duration) {
 	start := time.Now()
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), s.timeout)
 	rtt = time.Since(start)
-	if err != nil {
-		return false, s.timeout
+	switch {
+	case err == nil:
+		conn.Close()
+		return "open", rtt
+	case isTimeout(err):
+		return "filtered", rtt
+	case isRefused(err):
+		return "closed", rtt
+	default:
+		return "filtered", rtt // no route, network unreachable, ...
 	}
-	conn.Close()
-	return true, rtt
 }
 
 // isPortOpen is kept for callers that only need the open/closed result.
 func (s *Scanner) isPortOpen(host string, port int) bool {
-	open, _ := s.probePort(host, port)
-	return open
+	state, _ := s.probePort(host, port)
+	return state == "open"
 }
 
 func (s *Scanner) isHostAlive(host string) bool {
 	// A bare host with no port is not a valid dial target, so probe a few
-	// common ports. A successful connect OR a "connection refused" both prove
-	// the host is up; only a timeout (no route / filtered) means down.
+	// common ports in parallel. A successful connect OR a "connection refused"
+	// both prove the host is up; only timeouts everywhere (no route /
+	// filtered) mean down. Returns as soon as any probe shows the host alive.
 	probes := []int{80, 443, 22, 3389, 445}
+	alive := make(chan bool, len(probes))
 	for _, p := range probes {
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(p)), s.timeout)
-		if err == nil {
-			conn.Close()
-			return true
-		}
-		if !isTimeout(err) {
-			// Refused/reset => something answered => host is alive.
+		go func(p int) {
+			state, _ := s.probePort(host, p)
+			alive <- state == "open" || state == "closed"
+		}(p)
+	}
+	for range probes {
+		if <-alive {
 			return true
 		}
 	}
 	return false
+}
+
+// isRefused reports a connection actively refused or reset by the target.
+// Windows reports these as WSAECONNREFUSED (10061) / WSAECONNRESET (10054),
+// which syscall.ECONNREFUSED does not match there, so fall back to the text.
+func isRefused(err error) bool {
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "refused") || strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "forcibly closed")
 }
 
 func isTimeout(err error) bool {
