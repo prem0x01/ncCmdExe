@@ -51,6 +51,7 @@ var (
 
 // Client holds connection parameters.
 type Client struct {
+	sec         Security
 	host        string
 	port        int
 	udp         bool
@@ -81,6 +82,9 @@ func (c *Client) WithFileSend(path string) *Client { c.sendFile = path; return c
 
 // WithFileRecv tells the client to receive a file from the server.
 func (c *Client) WithFileRecv(recv bool) *Client { c.recvFile = recv; return c }
+
+// WithSecurity sets TLS, pin and shared-secret options.
+func (c *Client) WithSecurity(sec Security) *Client { c.sec = sec; return c }
 
 // WithRemoteShell enables the full PTY interactive shell mode.
 func (c *Client) WithRemoteShell(v bool) *Client { c.remoteShell = v; return c }
@@ -122,6 +126,17 @@ func (c *Client) Connect() {
 		}
 	}
 	setNoDelay(conn)
+
+	if c.sec.TLS || c.sec.PSK != "" {
+		secured, err := c.sec.clientHandshake(conn, func(fp string) {
+			fmt.Println(cliInfo.Render("⚠  server certificate not pinned (SHA-256 " + fp + "); use --pin to prevent MITM"))
+		})
+		if err != nil {
+			fmt.Println(cliErr.Render(fmt.Sprintf("✗  %s: %v", addr, err)))
+			return
+		}
+		conn = secured
+	}
 
 	fmt.Println(clientStyle.Render(fmt.Sprintf("✔  Connected to %s://%s", proto, addr)))
 

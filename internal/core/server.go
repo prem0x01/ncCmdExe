@@ -4,6 +4,7 @@ package core
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"log"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -44,6 +46,8 @@ type Server struct {
 	execMode    bool // framed exec REPL (--exec-mode)
 	remoteShell bool // full PTY remote-shell with OS handshake (--tty)
 	captureOpts stream.CaptureOptions
+	sec         Security
+	tlsCfg      *tls.Config
 }
 
 // NewServer creates a configured Server.
@@ -65,15 +69,34 @@ func (s *Server) WithRemoteShell(v bool) *Server { s.remoteShell = v; return s }
 // WithCapture configures what --stream captures and at what resolution.
 func (s *Server) WithCapture(opts stream.CaptureOptions) *Server { s.captureOpts = opts; return s }
 
+// WithSecurity sets the bind address, TLS and shared-secret options.
+func (s *Server) WithSecurity(sec Security) *Server { s.sec = sec; return s }
+
 // Start begins listening and blocks until SIGINT/SIGTERM.
 func (s *Server) Start() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	addr := fmt.Sprintf(":%d", s.port)
+	addr := net.JoinHostPort(s.sec.Bind, strconv.Itoa(s.port))
 	if s.udp {
 		s.startUDP(ctx, addr)
 		return
+	}
+
+	if s.sec.TLS {
+		cfg, fp, err := s.sec.serverTLSConfig()
+		if err != nil {
+			log.Fatalf("tls: %v", err)
+		}
+		s.tlsCfg = cfg
+		fmt.Println(srvInfo.Render("TLS enabled. Certificate SHA-256: " + fp))
+		fmt.Println(srvInfo.Render("Clients can verify it with --pin " + fp))
+	}
+	if s.dangerousMode() && s.sec.PSK == "" {
+		fmt.Println(srvWarn.Render("WARNING: this mode gives the peer command execution and no --psk is set; anyone who can reach the port gets a shell."))
+	}
+	if s.dangerousMode() && !s.sec.TLS {
+		fmt.Println(srvWarn.Render("WARNING: traffic is not encrypted (use --tls)."))
 	}
 
 	lc := net.ListenConfig{Control: setReusePort}
@@ -103,6 +126,11 @@ func (s *Server) Start() {
 		fmt.Println(serverStyle.Render(fmt.Sprintf("↳ connection from %s", conn.RemoteAddr())))
 		go s.handleConnection(ctx, conn)
 	}
+}
+
+// dangerousMode reports whether a connected peer can run commands.
+func (s *Server) dangerousMode() bool {
+	return s.remoteShell || s.execMode || s.shell || s.execute != ""
 }
 
 // activeMode returns a short human-readable mode label.
@@ -170,6 +198,15 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 		}
 	}
 	setNoDelay(conn)
+
+	if s.tlsCfg != nil || s.sec.PSK != "" {
+		secured, err := s.sec.serverHandshake(conn, s.tlsCfg)
+		if err != nil {
+			fmt.Println(srvWarn.Render(fmt.Sprintf("✗ %s rejected: %v", conn.RemoteAddr(), err)))
+			return
+		}
+		conn = secured
+	}
 
 	switch {
 	case s.remoteShell:

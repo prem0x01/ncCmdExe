@@ -39,6 +39,13 @@ var (
 	uploadFile string // client: upload this file after connecting
 	recvFile   bool   // client: receive a file from server
 
+	bindAddr string
+	useTLS   bool
+	certFile string
+	keyFile  string
+	pskFlag  string
+	pinFlag  string
+
 	captureDisplay int    // server: --stream — which display index to capture
 	captureRegion  string // server: --stream — absolute region "X,Y,WxH", overrides --display
 	captureScale   int    // server: --stream — percent of native resolution, 0 = no scaling
@@ -113,7 +120,8 @@ var rootCmd = &cobra.Command{
 // silently ignored in favor of the TUI.
 func computeNoAction() bool {
 	return !listen && !scan && execute == "" && !streaming && !execMode && !ttyMode &&
-		uploadFile == "" && !recvFile
+		uploadFile == "" && !recvFile &&
+		!useTLS && pskFlag == "" && pinFlag == "" && certFile == ""
 }
 
 // resolveTarget picks the connection target: the positional arg takes
@@ -221,6 +229,14 @@ func init() {
 	f.IntVarP(&timeout, "timeout", "t", 5, "Connection / scan timeout in seconds")
 	f.BoolVarP(&keepAlive, "keep-alive", "k", false, "Enable TCP keep-alive")
 
+	// Transport security
+	f.StringVar(&bindAddr, "bind", "", "Listen address (default: all interfaces), e.g. 127.0.0.1")
+	f.BoolVar(&useTLS, "tls", false, "Encrypt with TLS (server: self-signed cert unless --cert/--key; TCP only)")
+	f.StringVar(&certFile, "cert", "", "Server TLS certificate (PEM)")
+	f.StringVar(&keyFile, "key", "", "Server TLS private key (PEM)")
+	f.StringVar(&pskFlag, "psk", "", "Shared secret both sides must know (or set NCCMDEXE_PSK)")
+	f.StringVar(&pinFlag, "pin", "", "Client: expected server certificate SHA-256 fingerprint")
+
 	// Execution modes
 	f.StringVarP(&execute, "execute", "e", "", "Execute a fixed command on connect (classic nc -e)")
 	f.BoolVarP(&shell, "shell", "s", false, "Spawn PTY interactive shell on connect")
@@ -294,15 +310,37 @@ func runTUI(prefillConnect string) {
 
 // ── CLI action handler ────────────────────────────────────────────────────────
 
+// securityFromFlags validates and collects the transport-security flags.
+func securityFromFlags() (core.Security, error) {
+	psk := pskFlag
+	if psk == "" {
+		psk = os.Getenv("NCCMDEXE_PSK")
+	}
+	sec := core.Security{Bind: bindAddr, TLS: useTLS || certFile != "", CertFile: certFile, KeyFile: keyFile, PSK: psk, Pin: pinFlag}
+	switch {
+	case (certFile == "") != (keyFile == ""):
+		return sec, fmt.Errorf("--cert and --key must be given together")
+	case pinFlag != "" && !sec.TLS:
+		return sec, fmt.Errorf("--pin requires --tls")
+	case udp && (sec.TLS || sec.PSK != ""):
+		return sec, fmt.Errorf("--tls/--psk are TCP only; drop --udp")
+	}
+	return sec, nil
+}
+
 func handleActions(args []string) error {
 	target := resolveTarget(host, args)
+	sec, err := securityFromFlags()
+	if err != nil {
+		return err
+	}
 
 	switch {
 	case listen && ttyMode:
-		core.NewServer(port, udp, "", false, keepAlive, false, false).WithRemoteShell(true).Start()
+		core.NewServer(port, udp, "", false, keepAlive, false, false).WithRemoteShell(true).WithSecurity(sec).Start()
 
 	case listen:
-		srv := core.NewServer(port, udp, execute, shell, keepAlive, streaming, execMode)
+		srv := core.NewServer(port, udp, execute, shell, keepAlive, streaming, execMode).WithSecurity(sec)
 		if streaming {
 			opts, err := prepareStreamOptions(captureDisplay, captureRegion, captureScale, utils.ActiveDisplayCount())
 			if err != nil {
@@ -331,10 +369,10 @@ func handleActions(args []string) error {
 		}
 
 	case target != "" && ttyMode:
-		core.NewClient(target, port, udp, timeout, keepAlive, false, false).WithRemoteShell(true).Connect()
+		core.NewClient(target, port, udp, timeout, keepAlive, false, false).WithRemoteShell(true).WithSecurity(sec).Connect()
 
 	case target != "":
-		c := core.NewClient(target, port, udp, timeout, keepAlive, streaming, execMode)
+		c := core.NewClient(target, port, udp, timeout, keepAlive, streaming, execMode).WithSecurity(sec)
 		if uploadFile != "" {
 			c.WithFileSend(uploadFile)
 		}

@@ -19,6 +19,10 @@ func resetFlags(t *testing.T) {
 		ttyMode = false
 		uploadFile = ""
 		recvFile = false
+		useTLS = false
+		pskFlag = ""
+		pinFlag = ""
+		certFile = ""
 	})
 }
 
@@ -36,6 +40,9 @@ func TestComputeNoActionAllFlagsSelectAnAction(t *testing.T) {
 		{"streaming", func() { streaming = true }},
 		{"execMode", func() { execMode = true }},
 		{"ttyMode", func() { ttyMode = true }},
+		{"tls", func() { useTLS = true }},
+		{"psk", func() { pskFlag = "x" }},
+		{"pin", func() { pinFlag = "ab" }},
 		{"uploadFile", func() { uploadFile = "file.txt" }},
 		{"recvFile", func() { recvFile = true }},
 	}
