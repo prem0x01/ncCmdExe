@@ -161,7 +161,7 @@ func TestExecuteCommandClassicDashE(t *testing.T) {
 	defer serverConn.Close()
 	defer clientConn.Close()
 
-	s := NewServer(0, false, "echo classic_e_output", false, false, false, false)
+	s := NewServer(ServerConfig{Mode: ModeExecute, Command: "echo classic_e_output"})
 
 	done := make(chan struct{})
 	go func() {

@@ -50,27 +50,21 @@ type Server struct {
 	tlsCfg      *tls.Config
 }
 
-// NewServer creates a configured Server.
-func NewServer(port int, udp bool, execute string, shell bool, keepAlive bool, streaming bool, execMode bool) *Server {
+// NewServer creates a Server from cfg.
+func NewServer(cfg ServerConfig) *Server {
 	return &Server{
-		port:      port,
-		udp:       udp,
-		execute:   execute,
-		shell:     shell,
-		keepAlive: keepAlive,
-		streaming: streaming,
-		execMode:  execMode,
+		port:        cfg.Port,
+		udp:         cfg.UDP,
+		execute:     cfg.Command,
+		shell:       cfg.Mode == ModeShell,
+		keepAlive:   cfg.KeepAlive,
+		streaming:   cfg.Mode == ModeStream,
+		execMode:    cfg.Mode == ModeExecREPL,
+		remoteShell: cfg.Mode == ModeTTY,
+		captureOpts: cfg.Capture,
+		sec:         cfg.Security,
 	}
 }
-
-// WithRemoteShell enables the full PTY remote-shell mode.
-func (s *Server) WithRemoteShell(v bool) *Server { s.remoteShell = v; return s }
-
-// WithCapture configures what --stream captures and at what resolution.
-func (s *Server) WithCapture(opts stream.CaptureOptions) *Server { s.captureOpts = opts; return s }
-
-// WithSecurity sets the bind address, TLS and shared-secret options.
-func (s *Server) WithSecurity(sec Security) *Server { s.sec = sec; return s }
 
 // Start begins listening and blocks until SIGINT/SIGTERM.
 func (s *Server) Start() {

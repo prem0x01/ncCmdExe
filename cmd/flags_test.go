@@ -2,7 +2,10 @@ package cmd
 
 import (
 	"image"
+	"strings"
 	"testing"
+
+	"github.com/prem0x01/ncCmdExe/internal/core"
 )
 
 // resetFlags restores every mode-selecting package var to its zero value
@@ -14,6 +17,7 @@ func resetFlags(t *testing.T) {
 		listen = false
 		scan = false
 		execute = ""
+		shell = false
 		streaming = false
 		execMode = false
 		ttyMode = false
@@ -37,6 +41,7 @@ func TestComputeNoActionAllFlagsSelectAnAction(t *testing.T) {
 		{"listen", func() { listen = true }},
 		{"scan", func() { scan = true }},
 		{"execute", func() { execute = "whoami" }},
+		{"shell", func() { shell = true }},
 		{"streaming", func() { streaming = true }},
 		{"execMode", func() { execMode = true }},
 		{"ttyMode", func() { ttyMode = true }},
@@ -220,5 +225,39 @@ func TestResolveCaptureOptionsWithRegion(t *testing.T) {
 func TestResolveCaptureOptionsInvalidRegion(t *testing.T) {
 	if _, err := resolveCaptureOptions(0, "not-a-region", 0); err == nil {
 		t.Error("expected error for invalid region, got nil")
+	}
+}
+
+func TestSelectMode(t *testing.T) {
+	cases := []struct {
+		name    string
+		set     func()
+		want    core.Mode
+		wantErr string
+	}{
+		{"none", func() {}, core.ModeRelay, ""},
+		{"execute", func() { execute = "id" }, core.ModeExecute, ""},
+		{"shell", func() { shell = true }, core.ModeShell, ""},
+		{"exec-mode", func() { execMode = true }, core.ModeExecREPL, ""},
+		{"tty", func() { ttyMode = true }, core.ModeTTY, ""},
+		{"stream", func() { streaming = true }, core.ModeStream, ""},
+		{"tty+stream", func() { ttyMode = true; streaming = true }, core.ModeRelay, "--tty, --stream"},
+		{"execute+shell", func() { execute = "id"; shell = true }, core.ModeRelay, "--execute, --shell"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetFlags(t)
+			tc.set()
+			got, err := selectMode()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("got (%v, %v), want %v", got, err, tc.want)
+			}
+		})
 	}
 }

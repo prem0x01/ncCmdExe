@@ -1,0 +1,62 @@
+package core
+
+import (
+	"fmt"
+
+	"github.com/prem0x01/ncCmdExe/internal/stream"
+)
+
+// Mode is what a connection is used for. Exactly one mode is active per
+// process; ModeRelay is the classic netcat stdin/stdout relay.
+type Mode int
+
+const (
+	ModeRelay    Mode = iota // plain relay (default)
+	ModeExecute              // run one fixed command per connection (-e)
+	ModeShell                // interactive bind shell (-s)
+	ModeExecREPL             // framed exec REPL (--exec-mode)
+	ModeTTY                  // PTY remote shell (--tty)
+	ModeStream               // screen stream (--stream)
+)
+
+func (m Mode) String() string {
+	switch m {
+	case ModeRelay:
+		return "relay"
+	case ModeExecute:
+		return "execute"
+	case ModeShell:
+		return "shell"
+	case ModeExecREPL:
+		return "exec-mode"
+	case ModeTTY:
+		return "tty"
+	case ModeStream:
+		return "stream"
+	}
+	return fmt.Sprintf("Mode(%d)", int(m))
+}
+
+// ServerConfig configures a listener.
+type ServerConfig struct {
+	Port      int
+	UDP       bool
+	KeepAlive bool
+	Mode      Mode
+	Command   string // ModeExecute: the command to run
+	Capture   stream.CaptureOptions
+	Security  Security
+}
+
+// ClientConfig configures an outgoing connection.
+type ClientConfig struct {
+	Host      string
+	Port      int
+	UDP       bool
+	Timeout   int // seconds
+	KeepAlive bool
+	Mode      Mode
+	SendFile  string // local path to upload after connecting
+	RecvFile  bool   // receive a file from the server
+	Security  Security
+}

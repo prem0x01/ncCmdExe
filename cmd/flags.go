@@ -119,7 +119,7 @@ var rootCmd = &cobra.Command{
 // forgetting one (as happened with --tty) causes that mode's flag to be
 // silently ignored in favor of the TUI.
 func computeNoAction() bool {
-	return !listen && !scan && execute == "" && !streaming && !execMode && !ttyMode &&
+	return !listen && !scan && execute == "" && !shell && !streaming && !execMode && !ttyMode &&
 		uploadFile == "" && !recvFile &&
 		!useTLS && pskFlag == "" && pinFlag == "" && certFile == ""
 }
@@ -284,27 +284,31 @@ func runTUI(prefillConnect string) {
 	}
 
 	act := final.(ui.Model).Action()
-	switch act.Kind {
-	case "remote-shell-server":
-		core.NewServer(act.Port, false, "", false, false, false, false).WithRemoteShell(true).Start()
-	case "remote-shell-client":
-		fmt.Printf("Attaching to remote shell on %s:%d …\n", act.Host, act.Port)
-		core.NewClient(act.Host, act.Port, false, 5, false, false, false).WithRemoteShell(true).Connect()
-	case "connect":
-		fmt.Printf("Connecting to %s:%d …\n", act.Host, act.Port)
-		core.NewClient(act.Host, act.Port, false, 5, false, false, false).Connect()
-	case "listen":
-		core.NewServer(act.Port, false, "", false, false, false, false).Start()
-	case "shell":
-		core.NewServer(act.Port, false, "", true, false, false, false).Start()
-	case "exec-server":
-		core.NewServer(act.Port, false, "", false, false, false, true).Start()
-	case "exec-client":
-		core.NewClient(act.Host, act.Port, false, 5, false, false, true).Connect()
-	case "stream-send":
-		core.NewServer(act.Port, false, "", false, false, true, false).Start()
-	case "stream-recv":
-		core.NewClient(act.Host, act.Port, false, 5, false, true, false).Connect()
+	srvMode := map[string]core.Mode{
+		"remote-shell-server": core.ModeTTY,
+		"listen":              core.ModeRelay,
+		"shell":               core.ModeShell,
+		"exec-server":         core.ModeExecREPL,
+		"stream-send":         core.ModeStream,
+	}
+	cliMode := map[string]core.Mode{
+		"remote-shell-client": core.ModeTTY,
+		"connect":             core.ModeRelay,
+		"exec-client":         core.ModeExecREPL,
+		"stream-recv":         core.ModeStream,
+	}
+	if m, ok := srvMode[act.Kind]; ok {
+		core.NewServer(core.ServerConfig{Port: act.Port, Mode: m}).Start()
+		return
+	}
+	if m, ok := cliMode[act.Kind]; ok {
+		switch act.Kind {
+		case "remote-shell-client":
+			fmt.Printf("Attaching to remote shell on %s:%d …\n", act.Host, act.Port)
+		case "connect":
+			fmt.Printf("Connecting to %s:%d …\n", act.Host, act.Port)
+		}
+		core.NewClient(core.ClientConfig{Host: act.Host, Port: act.Port, Timeout: 5, Mode: m}).Connect()
 	}
 }
 
@@ -328,6 +332,28 @@ func securityFromFlags() (core.Security, error) {
 	return sec, nil
 }
 
+// selectMode turns the mode flags into a single core.Mode and rejects
+// combinations that would otherwise silently pick one.
+func selectMode() (core.Mode, error) {
+	var set []string
+	mode := core.ModeRelay
+	pick := func(on bool, name string, m core.Mode) {
+		if on {
+			set = append(set, name)
+			mode = m
+		}
+	}
+	pick(execute != "", "--execute", core.ModeExecute)
+	pick(shell, "--shell", core.ModeShell)
+	pick(execMode, "--exec-mode", core.ModeExecREPL)
+	pick(ttyMode, "--tty", core.ModeTTY)
+	pick(streaming, "--stream", core.ModeStream)
+	if len(set) > 1 {
+		return core.ModeRelay, fmt.Errorf("conflicting mode flags: %s (choose one)", strings.Join(set, ", "))
+	}
+	return mode, nil
+}
+
 func handleActions(args []string) error {
 	target := resolveTarget(host, args)
 	sec, err := securityFromFlags()
@@ -335,20 +361,25 @@ func handleActions(args []string) error {
 		return err
 	}
 
-	switch {
-	case listen && ttyMode:
-		core.NewServer(port, udp, "", false, keepAlive, false, false).WithRemoteShell(true).WithSecurity(sec).Start()
+	mode, err := selectMode()
+	if err != nil {
+		return err
+	}
+	if scan && (listen || mode != core.ModeRelay) {
+		return fmt.Errorf("--scan cannot be combined with --listen or a mode flag")
+	}
 
+	switch {
 	case listen:
-		srv := core.NewServer(port, udp, execute, shell, keepAlive, streaming, execMode).WithSecurity(sec)
-		if streaming {
+		cfg := core.ServerConfig{Port: port, UDP: udp, KeepAlive: keepAlive, Mode: mode, Command: execute, Security: sec}
+		if mode == core.ModeStream {
 			opts, err := prepareStreamOptions(captureDisplay, captureRegion, captureScale, utils.ActiveDisplayCount())
 			if err != nil {
 				return err
 			}
-			srv.WithCapture(opts)
+			cfg.Capture = opts
 		}
-		srv.Start()
+		core.NewServer(cfg).Start()
 
 	case scan:
 		sc := scanner.New(scanner.ScannerConfig{
@@ -368,18 +399,11 @@ func handleActions(args []string) error {
 			return fmt.Errorf("scan requires a target host or --range")
 		}
 
-	case target != "" && ttyMode:
-		core.NewClient(target, port, udp, timeout, keepAlive, false, false).WithRemoteShell(true).WithSecurity(sec).Connect()
-
 	case target != "":
-		c := core.NewClient(target, port, udp, timeout, keepAlive, streaming, execMode).WithSecurity(sec)
-		if uploadFile != "" {
-			c.WithFileSend(uploadFile)
-		}
-		if recvFile {
-			c.WithFileRecv(true)
-		}
-		c.Connect()
+		core.NewClient(core.ClientConfig{
+			Host: target, Port: port, UDP: udp, Timeout: timeout, KeepAlive: keepAlive,
+			Mode: mode, SendFile: uploadFile, RecvFile: recvFile, Security: sec,
+		}).Connect()
 
 	default:
 		return fmt.Errorf("nothing to do — run 'ncCmdExe --help'")

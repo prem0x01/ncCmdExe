@@ -64,30 +64,22 @@ type Client struct {
 	recvFile    bool   // receive a file from server
 }
 
-// NewClient creates a configured Client.
-func NewClient(host string, port int, udp bool, timeout int, keepAlive bool, streaming bool, execMode bool) *Client {
+// NewClient creates a Client from cfg.
+func NewClient(cfg ClientConfig) *Client {
 	return &Client{
-		host:      host,
-		port:      port,
-		udp:       udp,
-		timeout:   timeout,
-		keepAlive: keepAlive,
-		streaming: streaming,
-		execMode:  execMode,
+		host:        cfg.Host,
+		port:        cfg.Port,
+		udp:         cfg.UDP,
+		timeout:     cfg.Timeout,
+		keepAlive:   cfg.KeepAlive,
+		streaming:   cfg.Mode == ModeStream,
+		execMode:    cfg.Mode == ModeExecREPL,
+		remoteShell: cfg.Mode == ModeTTY,
+		sendFile:    cfg.SendFile,
+		recvFile:    cfg.RecvFile,
+		sec:         cfg.Security,
 	}
 }
-
-// WithFileSend sets the local file to upload after connecting.
-func (c *Client) WithFileSend(path string) *Client { c.sendFile = path; return c }
-
-// WithFileRecv tells the client to receive a file from the server.
-func (c *Client) WithFileRecv(recv bool) *Client { c.recvFile = recv; return c }
-
-// WithSecurity sets TLS, pin and shared-secret options.
-func (c *Client) WithSecurity(sec Security) *Client { c.sec = sec; return c }
-
-// WithRemoteShell enables the full PTY interactive shell mode.
-func (c *Client) WithRemoteShell(v bool) *Client { c.remoteShell = v; return c }
 
 // TestConnection dials and immediately closes.
 func (c *Client) TestConnection() error {
