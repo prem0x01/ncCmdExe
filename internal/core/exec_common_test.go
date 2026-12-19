@@ -157,3 +157,43 @@ func TestReceiveFileBody(t *testing.T) {
 		})
 	}
 }
+
+func TestSplitArgs(t *testing.T) {
+	cases := []struct {
+		in   string
+		want []string
+		err  bool
+	}{
+		{"echo hello", []string{"echo", "hello"}, false},
+		{`echo "hello world"`, []string{"echo", "hello world"}, false},
+		{`sh -c 'echo hi'`, []string{"sh", "-c", "echo hi"}, false},
+		{`cmd "a\"b"`, []string{"cmd", `a"b`}, false},
+		{`cmd "a\\b"`, []string{"cmd", `a\b`}, false},
+		{"  spaces  ", []string{"spaces"}, false},
+		{"", nil, false},
+		{"unclosed '", nil, true},
+		{`unclosed "`, nil, true},
+	}
+	for _, tc := range cases {
+		got, err := splitArgs(tc.in)
+		if tc.err {
+			if err == nil {
+				t.Errorf("splitArgs(%q): want error, got %v", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("splitArgs(%q): unexpected error: %v", tc.in, err)
+			continue
+		}
+		if len(got) != len(tc.want) {
+			t.Errorf("splitArgs(%q) = %v, want %v", tc.in, got, tc.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Errorf("splitArgs(%q)[%d] = %q, want %q", tc.in, i, got[i], tc.want[i])
+			}
+		}
+	}
+}

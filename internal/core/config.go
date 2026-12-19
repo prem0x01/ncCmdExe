@@ -42,6 +42,7 @@ type ServerConfig struct {
 	Port      int
 	UDP       bool
 	KeepAlive bool
+	Once      bool // exit after the first connection is handled (--once)
 	Mode      Mode
 	Command   string // ModeExecute: the command to run
 	Capture   stream.CaptureOptions

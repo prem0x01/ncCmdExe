@@ -15,7 +15,6 @@ import (
 	"os/signal"
 	"runtime"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -42,6 +41,7 @@ type Server struct {
 	execute     string // single command to run on connect (-e)
 	shell       bool   // interactive bind shell (-s)
 	keepAlive   bool
+	once        bool // exit after the first connection is handled (--once)
 	streaming   bool // screen stream (--stream)
 	execMode    bool // framed exec REPL (--exec-mode)
 	remoteShell bool // full PTY remote-shell with OS handshake (--tty)
@@ -58,6 +58,7 @@ func NewServer(cfg ServerConfig) *Server {
 		execute:     cfg.Command,
 		shell:       cfg.Mode == ModeShell,
 		keepAlive:   cfg.KeepAlive,
+		once:        cfg.Once,
 		streaming:   cfg.Mode == ModeStream,
 		execMode:    cfg.Mode == ModeExecREPL,
 		remoteShell: cfg.Mode == ModeTTY,
@@ -122,6 +123,11 @@ func (s *Server) Start() {
 			}
 		}
 		fmt.Println(serverStyle.Render(fmt.Sprintf("↳ connection from %s", conn.RemoteAddr())))
+		if s.once {
+			// Handle synchronously then exit — useful for one-shot bind shells.
+			s.handleConnection(ctx, conn)
+			return
+		}
 		go s.handleConnection(ctx, conn)
 	}
 }
@@ -295,8 +301,9 @@ func (s *Server) streamScreen(ctx context.Context, conn net.Conn) {
 // executeCommand runs one fixed command, wiring the connection as its I/O.
 // This is the classic netcat -e behaviour; no framing is used.
 func (s *Server) executeCommand(conn net.Conn, command string) {
-	parts := strings.Fields(command)
-	if len(parts) == 0 {
+	parts, err := splitArgs(command)
+	if err != nil || len(parts) == 0 {
+		fmt.Fprintf(conn, "[error] bad command: %v\n", err)
 		return
 	}
 	cmd := exec.Command(parts[0], parts[1:]...)
@@ -327,9 +334,9 @@ func (s *Server) relay(ctx context.Context, conn net.Conn) {
 // ── helpers ───────────────────────────────────────────────────────────────────
 
 func runCommand(command string) []byte {
-	parts := strings.Fields(command)
-	if len(parts) == 0 {
-		return nil
+	parts, err := splitArgs(command)
+	if err != nil || len(parts) == 0 {
+		return []byte(fmt.Sprintf("[error] bad command: %v\n", err))
 	}
 	out, err := exec.Command(parts[0], parts[1:]...).CombinedOutput()
 	if err != nil {

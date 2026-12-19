@@ -33,7 +33,7 @@ var (
 	verbose    bool
 	timeout    int
 	keepAlive  bool
-	onceFlag   bool   // server: exit after the first connection (--once)
+	onceFlag   bool // server: exit after the first connection (--once)
 	streaming  bool
 	execMode   bool   // framed exec REPL  (server: --exec-mode  client: --exec-mode)
 	ttyMode    bool   // full PTY remote shell (server: serve PTY  client: attach with raw terminal)
@@ -229,6 +229,7 @@ func init() {
 	f.BoolVarP(&udp, "udp", "u", false, "Use UDP instead of TCP")
 	f.IntVarP(&timeout, "timeout", "t", 5, "Connection / scan timeout in seconds")
 	f.BoolVarP(&keepAlive, "keep-alive", "k", false, "Enable TCP keep-alive")
+	f.BoolVar(&onceFlag, "once", false, "Server: exit after the first connection is handled")
 
 	// Transport security
 	f.StringVar(&bindAddr, "bind", "", "Listen address (default: all interfaces; 127.0.0.1 for -e/-s/--exec-mode/--tty)")
@@ -373,7 +374,7 @@ func handleActions(args []string) error {
 
 	switch {
 	case listen:
-		cfg := core.ServerConfig{Port: port, UDP: udp, KeepAlive: keepAlive, Mode: mode, Command: execute, Security: sec}
+		cfg := core.ServerConfig{Port: port, UDP: udp, KeepAlive: keepAlive, Once: onceFlag, Mode: mode, Command: execute, Security: sec}
 		if mode == core.ModeStream {
 			opts, err := prepareStreamOptions(captureDisplay, captureRegion, captureScale, utils.ActiveDisplayCount())
 			if err != nil {

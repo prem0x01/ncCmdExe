@@ -161,6 +161,65 @@ func envWithCwd(cwd string) []string {
 	return append(env, "PWD="+cwd)
 }
 
+// splitArgs splits a shell-like command string into a slice of arguments,
+// honouring single and double quotes. It is not a full POSIX shell parser —
+// it handles the common cases for -e "cmd arg1 arg2" and
+// -e "sh -c 'a b c'" without requiring a CGO dependency.
+//
+// Rules:
+//   - Tokens are separated by unquoted whitespace.
+//   - 'single-quoted' text is literal (no escapes).
+//   - "double-quoted" text honours \" and \\ but nothing else.
+//   - Unclosed quotes return an error.
+func splitArgs(s string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inSingle, inDouble := false, false
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case inSingle:
+			if c == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(c)
+			}
+		case inDouble:
+			if c == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+				i++
+				cur.WriteByte(s[i])
+			} else if c == '"' {
+				inDouble = false
+			} else {
+				cur.WriteByte(c)
+			}
+		case c == '\'':
+			inSingle = true
+		case c == '"':
+			inDouble = true
+		case c == ' ' || c == '\t':
+			if cur.Len() > 0 {
+				args = append(args, cur.String())
+				cur.Reset()
+			}
+		default:
+			cur.WriteByte(c)
+		}
+	}
+
+	if inSingle {
+		return nil, fmt.Errorf("unclosed single quote in command")
+	}
+	if inDouble {
+		return nil, fmt.Errorf("unclosed double quote in command")
+	}
+	if cur.Len() > 0 {
+		args = append(args, cur.String())
+	}
+	return args, nil
+}
+
 // safeDestPath maps a peer-supplied file name to a path inside dir. Only the
 // final path element of name is used, so "../../x", "/etc/passwd" and
 // "..\\x" cannot escape dir. Names that reduce to nothing are rejected.

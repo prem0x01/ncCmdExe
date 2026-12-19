@@ -300,7 +300,7 @@ func (s *Scanner) scanPorts(host string, ports []int) []ScanResult {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			open := s.isPortOpen(host, p)
+			open, rtt := s.probePort(host, p)
 
 			result := ScanResult{
 				Host:         host,
@@ -309,7 +309,7 @@ func (s *Scanner) scanPorts(host string, ports []int) []ScanResult {
 				Service:      s.getServiceName(p),
 				Open:         open,
 				State:        "closed",
-				ResponseTime: s.timeout,
+				ResponseTime: rtt,
 				Timestamp:    time.Now(),
 			}
 
@@ -340,14 +340,23 @@ func (s *Scanner) scanPorts(host string, ports []int) []ScanResult {
 	return results
 }
 
-func (s *Scanner) isPortOpen(host string, port int) bool {
-	// s.timeout is already a time.Duration; don't re-scale it.
+// probePort dials host:port and returns (open, rtt). rtt is the measured
+// dial latency when the port is open, and the full timeout when it is closed.
+func (s *Scanner) probePort(host string, port int) (open bool, rtt time.Duration) {
+	start := time.Now()
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), s.timeout)
+	rtt = time.Since(start)
 	if err != nil {
-		return false
+		return false, s.timeout
 	}
 	conn.Close()
-	return true
+	return true, rtt
+}
+
+// isPortOpen is kept for callers that only need the open/closed result.
+func (s *Scanner) isPortOpen(host string, port int) bool {
+	open, _ := s.probePort(host, port)
+	return open
 }
 
 func (s *Scanner) isHostAlive(host string) bool {
