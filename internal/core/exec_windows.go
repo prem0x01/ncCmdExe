@@ -135,7 +135,7 @@ func runSingleCommand(ctx context.Context, conn net.Conn, command, cwd string) (
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		protocol.SendPacket(conn, protocol.MsgData, []byte(fmt.Sprintf("pipe error: %v\r\n", err))) //nolint:errcheck
-		protocol.SendPacket(conn, protocol.MsgCmdExit, protocol.EncodeExitCode(1))                   //nolint:errcheck
+		protocol.SendPacket(conn, protocol.MsgCmdExit, protocol.EncodeExitCode(1))                  //nolint:errcheck
 		return
 	}
 	cmd.Stdout = pw
@@ -145,7 +145,7 @@ func runSingleCommand(ctx context.Context, conn net.Conn, command, cwd string) (
 		pw.Close()
 		pr.Close()
 		protocol.SendPacket(conn, protocol.MsgData, []byte(fmt.Sprintf("start error: %v\r\n", err))) //nolint:errcheck
-		protocol.SendPacket(conn, protocol.MsgCmdExit, protocol.EncodeExitCode(1))                    //nolint:errcheck
+		protocol.SendPacket(conn, protocol.MsgCmdExit, protocol.EncodeExitCode(1))                   //nolint:errcheck
 		return
 	}
 	pw.Close()
@@ -202,7 +202,6 @@ func cleanEnv() []string {
 	return env
 }
 
-
 func sendFile(conn net.Conn, localPath string) error {
 	f, err := os.Open(localPath)
 	if err != nil {
@@ -247,7 +246,11 @@ func recvFile(conn net.Conn, destDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	destPath := destDir + "\\" + name
+	destPath, err := safeDestPath(destDir, name)
+	if err != nil {
+		drainFile(conn)
+		return "", fmt.Errorf("rejected %q: %w", name, err)
+	}
 	out, err := os.Create(destPath)
 	if err != nil {
 		return "", err
@@ -281,8 +284,15 @@ done:
 }
 
 func receiveUpload(conn net.Conn, name string, size uint64) {
-	out, err := os.Create(name)
+	destPath, err := safeDestPath(".", name)
 	if err != nil {
+		drainFile(conn)
+		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
+		return
+	}
+	out, err := os.Create(destPath)
+	if err != nil {
+		drainFile(conn)
 		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
 		return
 	}

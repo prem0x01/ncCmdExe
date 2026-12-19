@@ -89,3 +89,25 @@ func TestEnvWithCwdSetsPWD(t *testing.T) {
 		t.Errorf("envWithCwd did not set PWD=/some/dir, got %v", env)
 	}
 }
+
+func TestSafeDestPath(t *testing.T) {
+	dir := filepath.Join("some", "dir")
+	good := map[string]string{
+		"a.txt":              filepath.Join(dir, "a.txt"),
+		"../../etc/passwd":   filepath.Join(dir, "passwd"),
+		"/etc/cron.d/x":      filepath.Join(dir, "x"),
+		`..\..\win\evil.dll`: filepath.Join(dir, "evil.dll"),
+		"sub/dir/f.bin":      filepath.Join(dir, "f.bin"),
+	}
+	for in, want := range good {
+		got, err := safeDestPath(dir, in)
+		if err != nil || got != want {
+			t.Errorf("safeDestPath(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", ".", "..", "a/..", "a/", "x\x00y"} {
+		if got, err := safeDestPath(dir, in); err == nil {
+			t.Errorf("safeDestPath(%q) = %q; want error", in, got)
+		}
+	}
+}

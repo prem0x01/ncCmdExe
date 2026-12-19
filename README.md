@@ -29,7 +29,7 @@ A modern, powerful tool for network interaction and debugging, written in Go —
 
 ## 📦 Installation
 
-> **Pre-requisite**: Make sure [Go](https://golang.org/dl/) is installed on your system (Go 1.18+ recommended)
+> **Pre-requisite**: Make sure [Go](https://golang.org/dl/) is installed on your system (Go 1.25+ required, see `go.mod`)
 
 ### 🔹 Option 1: Run directly (for development)
 

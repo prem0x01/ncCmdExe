@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -78,7 +77,7 @@ func NewClient(host string, port int, udp bool, timeout int, keepAlive bool, str
 }
 
 // WithFileSend sets the local file to upload after connecting.
-func (c *Client) WithFileSend(path string) *Client  { c.sendFile = path; return c }
+func (c *Client) WithFileSend(path string) *Client { c.sendFile = path; return c }
 
 // WithFileRecv tells the client to receive a file from the server.
 func (c *Client) WithFileRecv(recv bool) *Client { c.recvFile = recv; return c }
@@ -355,9 +354,15 @@ func (c *Client) execDownload(conn net.Conn, remoteName string) {
 
 // receiveFileInline saves a file transfer that arrives mid-REPL.
 func (c *Client) receiveFileInline(conn net.Conn, name string, size uint64) {
-	dest := filepath.Join(".", name)
+	dest, err := safeDestPath(".", name)
+	if err != nil {
+		drainFile(conn)
+		fmt.Println(cliErr.Render(fmt.Sprintf("rejected file name %q: %v", name, err)))
+		return
+	}
 	out, err := os.Create(dest)
 	if err != nil {
+		drainFile(conn)
 		fmt.Println(cliErr.Render(fmt.Sprintf("create %s: %v", dest, err)))
 		return
 	}

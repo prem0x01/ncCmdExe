@@ -42,7 +42,7 @@ func TestSendReadPacketRoundTrip(t *testing.T) {
 
 func TestReadPacketMultipleFrames(t *testing.T) {
 	var buf bytes.Buffer
-	SendPacket(&buf, MsgData, []byte("first"))  //nolint:errcheck
+	SendPacket(&buf, MsgData, []byte("first"))     //nolint:errcheck
 	SendPacket(&buf, MsgCmdExit, []byte("second")) //nolint:errcheck
 
 	typ1, p1, err := ReadPacket(&buf)

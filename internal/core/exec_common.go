@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -25,14 +26,14 @@ func remoteExecServer(conn net.Conn) {
 	}
 
 	protocol.SendPacket(conn, protocol.MsgCmdReady, []byte("ncCmdExe exec server ready\n")) //nolint:errcheck
-	protocol.SendPacket(conn, protocol.MsgCwd, []byte(cwd))                                  //nolint:errcheck
+	protocol.SendPacket(conn, protocol.MsgCwd, []byte(cwd))                                 //nolint:errcheck
 
 	type pkt struct {
 		typ     uint8
 		payload []byte
 	}
 
-	incoming    := make(chan pkt, 8)
+	incoming := make(chan pkt, 8)
 	interruptCh := make(chan struct{}, 1)
 
 	// Single reader — routes interrupts separately so they're never queued
@@ -61,7 +62,7 @@ func remoteExecServer(conn net.Conn) {
 		cancel context.CancelFunc
 	)
 	setCancel := func(c context.CancelFunc) { mu.Lock(); cancel = c; mu.Unlock() }
-	interrupt  := func() {
+	interrupt := func() {
 		mu.Lock()
 		if cancel != nil {
 			cancel()
@@ -157,4 +158,29 @@ func envWithCwd(cwd string) []string {
 		}
 	}
 	return append(env, "PWD="+cwd)
+}
+
+// safeDestPath maps a peer-supplied file name to a path inside dir. Only the
+// final path element of name is used, so "../../x", "/etc/passwd" and
+// "..\\x" cannot escape dir. Names that reduce to nothing are rejected.
+func safeDestPath(dir, name string) (string, error) {
+	name = strings.ReplaceAll(name, "\\", "/")
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		name = name[i+1:]
+	}
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, 0) {
+		return "", fmt.Errorf("invalid file name")
+	}
+	return filepath.Join(dir, name), nil
+}
+
+// drainFile consumes frames up to and including MsgFileDone so a rejected
+// transfer does not leave file data on the wire to desync later reads.
+func drainFile(conn net.Conn) {
+	for {
+		typ, _, err := protocol.ReadPacket(conn)
+		if err != nil || typ == protocol.MsgFileDone || typ == protocol.MsgFileError {
+			return
+		}
+	}
 }

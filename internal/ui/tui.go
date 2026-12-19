@@ -18,9 +18,9 @@ import (
 type sessionState int
 
 const (
-	menuView sessionState = iota
-	remoteShellClientView // connect to a remote shell server (raw TTY)
-	remoteShellServerView // serve a PTY shell to incoming connections
+	menuView              sessionState = iota
+	remoteShellClientView              // connect to a remote shell server (raw TTY)
+	remoteShellServerView              // serve a PTY shell to incoming connections
 	connectView
 	listenView
 	shellView

@@ -23,14 +23,14 @@ const (
 	MsgFrame uint8 = 0x01 // JPEG frame
 
 	// Remote execution (interactive shell / exec)
-	MsgData     uint8 = 0x10 // stdin/stdout/stderr bytes
-	MsgResize   uint8 = 0x11 // terminal resize  [rows uint16 BE][cols uint16 BE]
-	MsgCmdRun   uint8 = 0x12 // run a command    [NUL-terminated command string]
-	MsgCmdExit  uint8 = 0x13 // command finished [exit-code uint32 BE]
-	MsgCmdReady      uint8 = 0x14 // server ready for commands (sent after connect)
-	MsgSysInfo       uint8 = 0x15 // OS/shell info [key=value\n...]
-	MsgCmdInterrupt  uint8 = 0x16 // client → server: kill running command (Ctrl+C)
-	MsgCwd           uint8 = 0x17 // server → client: current working directory
+	MsgData         uint8 = 0x10 // stdin/stdout/stderr bytes
+	MsgResize       uint8 = 0x11 // terminal resize  [rows uint16 BE][cols uint16 BE]
+	MsgCmdRun       uint8 = 0x12 // run a command    [NUL-terminated command string]
+	MsgCmdExit      uint8 = 0x13 // command finished [exit-code uint32 BE]
+	MsgCmdReady     uint8 = 0x14 // server ready for commands (sent after connect)
+	MsgSysInfo      uint8 = 0x15 // OS/shell info [key=value\n...]
+	MsgCmdInterrupt uint8 = 0x16 // client → server: kill running command (Ctrl+C)
+	MsgCwd          uint8 = 0x17 // server → client: current working directory
 
 	// File transfer
 	MsgFileHeader uint8 = 0x20 // start of file    [uint32 name-len][name][uint64 size BE]

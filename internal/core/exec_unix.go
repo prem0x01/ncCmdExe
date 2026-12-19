@@ -122,7 +122,7 @@ func runSingleCommand(ctx context.Context, conn net.Conn, command, cwd string) (
 	if dir, ok := parseCD(command, cwd); ok {
 		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 			msg := "cd: " + dir + ": no such directory\n"
-			protocol.SendPacket(conn, protocol.MsgData, []byte(msg))   //nolint:errcheck
+			protocol.SendPacket(conn, protocol.MsgData, []byte(msg))                   //nolint:errcheck
 			protocol.SendPacket(conn, protocol.MsgCmdExit, protocol.EncodeExitCode(1)) //nolint:errcheck
 			return
 		}
@@ -141,7 +141,7 @@ func runSingleCommand(ctx context.Context, conn net.Conn, command, cwd string) (
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		protocol.SendPacket(conn, protocol.MsgData, []byte(fmt.Sprintf("pipe error: %v\n", err))) //nolint:errcheck
-		protocol.SendPacket(conn, protocol.MsgCmdExit, protocol.EncodeExitCode(1))                 //nolint:errcheck
+		protocol.SendPacket(conn, protocol.MsgCmdExit, protocol.EncodeExitCode(1))                //nolint:errcheck
 		return
 	}
 	cmd.Stdout = pw
@@ -214,7 +214,6 @@ func cleanEnv() []string {
 	return env
 }
 
-
 // sendFile transfers a local file to the remote via the framed protocol.
 func sendFile(conn net.Conn, localPath string) error {
 	f, err := os.Open(localPath)
@@ -272,7 +271,11 @@ func recvFile(conn net.Conn, destDir string) (string, error) {
 		return "", err
 	}
 
-	destPath := fmt.Sprintf("%s/%s", destDir, name)
+	destPath, err := safeDestPath(destDir, name)
+	if err != nil {
+		drainFile(conn)
+		return "", fmt.Errorf("rejected %q: %w", name, err)
+	}
 	out, err := os.Create(destPath)
 	if err != nil {
 		return "", fmt.Errorf("create %s: %w", destPath, err)
@@ -311,8 +314,15 @@ done:
 
 // receiveUpload handles an incoming file from the client (already past the header).
 func receiveUpload(conn net.Conn, name string, size uint64) {
-	out, err := os.Create(name)
+	destPath, err := safeDestPath(".", name)
 	if err != nil {
+		drainFile(conn)
+		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
+		return
+	}
+	out, err := os.Create(destPath)
+	if err != nil {
+		drainFile(conn)
 		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
 		return
 	}
