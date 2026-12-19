@@ -21,30 +21,34 @@ import (
 // ── flags ─────────────────────────────────────────────────────────────────────
 
 var (
-	listen     bool
-	port       int
-	host       string
-	udp        bool
-	execute    string
-	shell      bool
-	scan       bool
-	scanPorts  string
-	scanRange  string
-	version    bool // service version detection (--version-scan)
-	jsonOut    bool
-	workers    int
-	verbose    bool
-	timeout    int
-	keepAlive  bool
-	onceFlag   bool // server: exit after the first connection (--once)
-	maxConns   int
-	retries    int
-	maxFileStr string
-	streaming  bool
-	execMode   bool   // framed exec REPL  (server: --exec-mode  client: --exec-mode)
-	ttyMode    bool   // full PTY remote shell (server: serve PTY  client: attach with raw terminal)
-	uploadFile string // client: upload this file after connecting
-	recvFile   bool   // client: receive a file from server
+	listen    bool
+	port      int
+	host      string
+	udp       bool
+	execute   string
+	shell     bool
+	scan      bool
+	scanPorts string
+	scanRange string
+	version   bool // service version detection (--version-scan)
+	jsonOut   bool
+	zeroIO    bool
+
+	// Set in RunE: whether -p / --ports were given (not just defaulted).
+	portSetExplicitly, portsSetExplicitly bool
+	workers                               int
+	verbose                               bool
+	timeout                               int
+	keepAlive                             bool
+	onceFlag                              bool // server: exit after the first connection (--once)
+	maxConns                              int
+	retries                               int
+	maxFileStr                            string
+	streaming                             bool
+	execMode                              bool   // framed exec REPL  (server: --exec-mode  client: --exec-mode)
+	ttyMode                               bool   // full PTY remote shell (server: serve PTY  client: attach with raw terminal)
+	uploadFile                            string // client: upload this file after connecting
+	recvFile                              bool   // client: receive a file from server
 
 	bindAddr string
 	useTLS   bool
@@ -113,6 +117,8 @@ var rootCmd = &cobra.Command{
 		// Flags parsed fine: from here on errors are runtime errors, not
 		// usage mistakes, so don't dump the help text on them.
 		cmd.SilenceUsage = true
+		portSetExplicitly = cmd.Flags().Changed("port")
+		portsSetExplicitly = cmd.Flags().Changed("ports")
 		noAction := computeNoAction()
 
 		if noAction && len(args) == 0 {
@@ -135,7 +141,7 @@ var rootCmd = &cobra.Command{
 func computeNoAction() bool {
 	return !listen && !scan && execute == "" && !shell && !streaming && !execMode && !ttyMode &&
 		uploadFile == "" && !recvFile &&
-		!useTLS && pskFlag == "" && pinFlag == "" && certFile == "" && retries == 0
+		!useTLS && pskFlag == "" && pinFlag == "" && certFile == "" && retries == 0 && !zeroIO
 }
 
 // resolveTarget picks the connection target: the positional arg takes
@@ -278,6 +284,7 @@ func init() {
 	f.StringVar(&scanPorts, "ports", "1-1000", "Ports to scan (e.g. 80,443 or 1-1000)")
 	f.StringVar(&scanRange, "range", "", "IP range to scan (e.g. 192.168.1.1-192.168.1.254)")
 	f.BoolVarP(&version, "version-scan", "V", false, "Service version detection during scan")
+	f.BoolVarP(&zeroIO, "zero-io", "z", false, "Check which ports are open and exit (like nc -z): exit 0 if any are open, 1 if none; uses --ports, or -p if given alone")
 	f.BoolVar(&jsonOut, "json", false, "Scan: print results as JSON on stdout")
 	f.IntVar(&workers, "workers", 100, "Scan: number of concurrent probes")
 	f.BoolVar(&verbose, "verbose", false, "Verbose scan output")
@@ -407,6 +414,10 @@ func handleActions(args []string) error {
 		return fmt.Errorf("--scan cannot be combined with --listen or a mode flag")
 	}
 
+	if zeroIO {
+		return runZeroIO(target, listen, scan, mode)
+	}
+
 	switch {
 	case listen:
 		cfg := core.ServerConfig{Port: port, UDP: udp, KeepAlive: keepAlive, Once: onceFlag, MaxConns: maxConns, Mode: mode, Command: execute, Security: sec}
@@ -499,4 +510,38 @@ func parseSize(s string) (uint64, error) {
 		return 0, fmt.Errorf("size too large")
 	}
 	return v * mult, nil
+}
+
+// runZeroIO implements -z: probe ports, print the open ones, and exit non-zero
+// when none are open so it can be used in scripts.
+func runZeroIO(target string, listening, scanning bool, mode core.Mode) error {
+	if listening || scanning || mode != core.ModeRelay {
+		return fmt.Errorf("--zero-io cannot be combined with --listen, --scan or a mode flag")
+	}
+	if target == "" {
+		return fmt.Errorf("--zero-io needs a target host")
+	}
+	if workers < 1 {
+		return fmt.Errorf("--workers must be >= 1")
+	}
+	ports := scanPorts
+	if !portsSetExplicitly && portSetExplicitly {
+		ports = strconv.Itoa(port)
+	}
+	sc := scanner.New(scanner.ScannerConfig{
+		Timeout:        time.Duration(timeout) * time.Second,
+		MaxWorkers:     workers,
+		SKipHostDomain: true,
+	})
+	open, err := sc.OpenPorts(target, ports)
+	if err != nil {
+		return err
+	}
+	for _, p := range open {
+		fmt.Printf("%s %d open\n", target, p)
+	}
+	if len(open) == 0 {
+		os.Exit(1)
+	}
+	return nil
 }

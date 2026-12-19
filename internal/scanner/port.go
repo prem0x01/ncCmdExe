@@ -450,6 +450,24 @@ func (s *Scanner) getServiceName(port int) string {
 	return "unknown"
 }
 
+// OpenPorts probes the given ports (e.g. "22,80,443" or "1-1000") and returns
+// the open ones in ascending order. It prints nothing and skips host-alive
+// detection, which makes it suitable for a netcat -z style check.
+func (s *Scanner) OpenPorts(host, portRange string) ([]int, error) {
+	ports, err := s.parsePorts(portRange)
+	if err != nil {
+		return nil, fmt.Errorf("parse ports: %w", err)
+	}
+	var open []int
+	for _, r := range s.scanPorts(host, ports) {
+		if r.Open {
+			open = append(open, r.Port)
+		}
+	}
+	sort.Ints(open)
+	return open, nil
+}
+
 func (s *Scanner) ScanHostWithResults(host, portRange string) []ScanResult {
 	ports, err := s.parsePorts(portRange)
 	if err != nil {

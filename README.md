@@ -120,6 +120,11 @@ Same PTY experience as `--tty`, but launched from the listener side (`-l -s`) in
 ./ncCmdExe -S 192.168.1.1 --ports 22,80,443 -V                  # service version detection
 ```
 
+```bash
+./ncCmdExe -z 192.168.1.1 -p 22          # like nc -z: prints "host 22 open", exit 0 if open, 1 if not
+./ncCmdExe -z 192.168.1.1 --ports 20-100  # list the open ports in a range
+```
+
 Ports are reported `open`, `closed` (actively refused) or `filtered` (timed out),
 each with the measured round-trip time. TCP only. `--version` prints the build
 version; service version detection moved from `-v` to `-V` / `--version-scan`.

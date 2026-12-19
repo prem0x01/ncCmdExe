@@ -122,3 +122,32 @@ func TestScanHostJSONModePrintsNothing(t *testing.T) {
 		t.Errorf("result not JSON-encodable: %v", err)
 	}
 }
+
+func TestOpenPorts(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	host, ps, _ := net.SplitHostPort(ln.Addr().String())
+	s := New(ScannerConfig{Timeout: time.Second, SKipHostDomain: true})
+	got, err := s.OpenPorts(host, ps)
+	if err != nil || len(got) != 1 || got[0] != mustAtoi(t, ps) {
+		t.Fatalf("OpenPorts = %v, %v; want [%s]", got, err, ps)
+	}
+	if got, _ := s.OpenPorts(host, "1"); len(got) != 0 {
+		t.Errorf("port 1 reported open: %v", got)
+	}
+	if _, err := s.OpenPorts(host, "bogus"); err == nil {
+		t.Error("bad port list accepted")
+	}
+}

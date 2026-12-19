@@ -28,6 +28,7 @@ func resetFlags(t *testing.T) {
 		pinFlag = ""
 		certFile = ""
 		retries = 0
+		zeroIO = false
 	})
 }
 
@@ -48,6 +49,7 @@ func TestComputeNoActionAllFlagsSelectAnAction(t *testing.T) {
 		{"ttyMode", func() { ttyMode = true }},
 		{"tls", func() { useTLS = true }},
 		{"retry", func() { retries = 2 }},
+		{"zeroIO", func() { zeroIO = true }},
 		{"psk", func() { pskFlag = "x" }},
 		{"pin", func() { pinFlag = "ab" }},
 		{"uploadFile", func() { uploadFile = "file.txt" }},
