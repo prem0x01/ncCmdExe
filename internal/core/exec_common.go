@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -181,6 +182,47 @@ func drainFile(conn net.Conn) {
 		typ, _, err := protocol.ReadPacket(conn)
 		if err != nil || typ == protocol.MsgFileDone || typ == protocol.MsgFileError {
 			return
+		}
+	}
+}
+
+// receiveFileBody copies MsgFileData frames into w until MsgFileDone. It never
+// writes more than size bytes: a peer that sends past its declared size fails
+// the transfer, and the remaining frames are still consumed so the stream
+// stays in sync. It also fails when fewer than size bytes arrive. It returns
+// the number of bytes written.
+func receiveFileBody(conn net.Conn, w io.Writer, size uint64) (uint64, error) {
+	var received uint64
+	var failure error
+	for {
+		typ, payload, err := protocol.ReadPacket(conn)
+		if err != nil {
+			return received, err
+		}
+		switch typ {
+		case protocol.MsgFileData:
+			if failure != nil {
+				continue
+			}
+			if uint64(len(payload)) > size-received {
+				failure = fmt.Errorf("peer sent more than the declared %d bytes", size)
+				continue
+			}
+			if _, err := w.Write(payload); err != nil {
+				failure = err
+				continue
+			}
+			received += uint64(len(payload))
+		case protocol.MsgFileDone:
+			if failure != nil {
+				return received, failure
+			}
+			if received != size {
+				return received, fmt.Errorf("incomplete transfer: got %d bytes, expected %d", received, size)
+			}
+			return received, nil
+		case protocol.MsgFileError:
+			return received, fmt.Errorf("remote error: %s", string(payload))
 		}
 	}
 }

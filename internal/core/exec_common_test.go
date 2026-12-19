@@ -1,9 +1,13 @@
 package core
 
 import (
+	"bytes"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/prem0x01/ncCmdExe/internal/protocol"
 )
 
 func TestParseCDNotACdCommand(t *testing.T) {
@@ -109,5 +113,47 @@ func TestSafeDestPath(t *testing.T) {
 		if got, err := safeDestPath(dir, in); err == nil {
 			t.Errorf("safeDestPath(%q) = %q; want error", in, got)
 		}
+	}
+}
+
+func TestReceiveFileBody(t *testing.T) {
+	cases := []struct {
+		name    string
+		size    uint64
+		chunks  []int
+		wantErr bool
+		want    int
+	}{
+		{"exact", 10, []int{4, 6}, false, 10},
+		{"empty", 0, nil, false, 0},
+		{"overrun", 10, []int{6, 6}, true, 6},
+		{"overrun single chunk", 3, []int{100}, true, 0},
+		{"short", 10, []int{4}, true, 4},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := net.Pipe()
+			defer a.Close()
+			defer b.Close()
+			go func() {
+				for _, n := range tc.chunks {
+					protocol.SendPacket(b, protocol.MsgFileData, make([]byte, n)) //nolint:errcheck
+				}
+				protocol.SendPacket(b, protocol.MsgFileDone, nil)     //nolint:errcheck
+				protocol.SendPacket(b, protocol.MsgCmdInterrupt, nil) //nolint:errcheck
+			}()
+			var buf bytes.Buffer
+			got, err := receiveFileBody(a, &buf, tc.size)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if int(got) != tc.want || buf.Len() != tc.want {
+				t.Fatalf("wrote %d (returned %d), want %d", buf.Len(), got, tc.want)
+			}
+			// The stream must still be framed: next packet is the sentinel.
+			if typ, _, err := protocol.ReadPacket(a); err != nil || typ != protocol.MsgCmdInterrupt {
+				t.Fatalf("stream desynced: typ=%d err=%v", typ, err)
+			}
+		})
 	}
 }

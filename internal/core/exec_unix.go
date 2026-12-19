@@ -282,31 +282,10 @@ func recvFile(conn net.Conn, destDir string) (string, error) {
 	}
 	defer out.Close()
 
-	// Loop until MsgFileDone regardless of the running byte count — stopping
-	// as soon as received >= size would leave the sender's trailing
-	// MsgFileDone frame unconsumed, desyncing the framing for whatever is
-	// read next on this connection.
-	received := uint64(0)
-	for {
-		msgType, payload, err := protocol.ReadPacket(conn)
-		if err != nil {
-			return destPath, err
-		}
-		switch msgType {
-		case protocol.MsgFileData:
-			if _, err := out.Write(payload); err != nil {
-				return destPath, err
-			}
-			received += uint64(len(payload))
-		case protocol.MsgFileDone:
-			goto done
-		case protocol.MsgFileError:
-			return destPath, fmt.Errorf("remote error: %s", string(payload))
-		}
-	}
-done:
-	if received != size {
-		return destPath, fmt.Errorf("incomplete transfer: got %d bytes, expected %d", received, size)
+	if _, err := receiveFileBody(conn, out, size); err != nil {
+		out.Close()
+		os.Remove(destPath)
+		return "", err
 	}
 	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
 	return destPath, nil
@@ -328,20 +307,11 @@ func receiveUpload(conn net.Conn, name string, size uint64) {
 	}
 	defer out.Close()
 
-	// See recvFile: must always drain through MsgFileDone, not stop as soon
-	// as the byte count matches, or the trailing frame desyncs the stream.
-	for {
-		msgType, payload, err := protocol.ReadPacket(conn)
-		if err != nil {
-			return
-		}
-		switch msgType {
-		case protocol.MsgFileData:
-			out.Write(payload) //nolint:errcheck
-		case protocol.MsgFileDone:
-			goto done
-		}
+	if _, err := receiveFileBody(conn, out, size); err != nil {
+		out.Close()
+		os.Remove(destPath)
+		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
+		return
 	}
-done:
 	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
 }
