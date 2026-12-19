@@ -42,6 +42,7 @@ type Server struct {
 	shell       bool   // interactive bind shell (-s)
 	keepAlive   bool
 	once        bool // exit after the first connection is handled (--once)
+	maxConns    int  // simultaneous connection cap, 0 = unlimited
 	streaming   bool // screen stream (--stream)
 	execMode    bool // framed exec REPL (--exec-mode)
 	remoteShell bool // full PTY remote-shell with OS handshake (--tty)
@@ -59,6 +60,7 @@ func NewServer(cfg ServerConfig) *Server {
 		shell:       cfg.Mode == ModeShell,
 		keepAlive:   cfg.KeepAlive,
 		once:        cfg.Once,
+		maxConns:    cfg.MaxConns,
 		streaming:   cfg.Mode == ModeStream,
 		execMode:    cfg.Mode == ModeExecREPL,
 		remoteShell: cfg.Mode == ModeTTY,
@@ -110,6 +112,11 @@ func (s *Server) Start() {
 
 	go func() { <-ctx.Done(); listener.Close() }()
 
+	var slots chan struct{}
+	if s.maxConns > 0 && !s.once {
+		slots = make(chan struct{}, s.maxConns)
+	}
+
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -132,7 +139,20 @@ func (s *Server) Start() {
 			}
 			continue
 		}
-		go s.handleConnection(ctx, conn)
+		if slots == nil {
+			go s.handleConnection(ctx, conn)
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+			go func() {
+				defer func() { <-slots }()
+				s.handleConnection(ctx, conn)
+			}()
+		default:
+			fmt.Println(srvWarn.Render(fmt.Sprintf("✗ %s refused: --max-conns %d reached", conn.RemoteAddr(), s.maxConns)))
+			conn.Close()
+		}
 	}
 }
 
@@ -330,15 +350,15 @@ func (s *Server) executeCommand(conn net.Conn, command string) {
 
 func (s *Server) relay(ctx context.Context, conn net.Conn) {
 	const bufSize = 64 * 1024
-	done := make(chan struct{})
 	go func() {
 		buf := make([]byte, bufSize)
 		io.CopyBuffer(conn, os.Stdin, buf) //nolint:errcheck
-		close(done)
 	}()
 	buf := make([]byte, bufSize)
 	io.CopyBuffer(os.Stdout, conn, buf) //nolint:errcheck
-	<-done
+	// Return as soon as the peer is gone. Waiting for stdin to reach EOF would
+	// keep this session (and its --max-conns slot, or --once) alive forever on
+	// a terminal; the stdin reader exits on its next failed write.
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────

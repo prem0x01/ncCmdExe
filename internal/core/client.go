@@ -361,7 +361,7 @@ func (c *Client) execDownload(conn net.Conn, remoteName string) {
 
 // receiveFileInline saves a file transfer that arrives mid-REPL.
 func (c *Client) receiveFileInline(conn net.Conn, name string, size uint64) {
-	dest, err := safeDestPath(".", name)
+	dest, err := incomingPath(".", name, size)
 	if err != nil {
 		drainFile(conn)
 		fmt.Println(cliErr.Render(fmt.Sprintf("rejected file name %q: %v", name, err)))

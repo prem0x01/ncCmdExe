@@ -222,3 +222,50 @@ func TestRunCommandEmptyReportsEmpty(t *testing.T) {
 		t.Fatalf("unexpected output %q", out)
 	}
 }
+
+func TestAdmitFileLimits(t *testing.T) {
+	t.Cleanup(func() { SetMaxFileSize(DefaultMaxFileSize) })
+	dir := t.TempDir()
+
+	SetMaxFileSize(100)
+	if err := admitFile(dir, 100); err != nil {
+		t.Errorf("size at the limit rejected: %v", err)
+	}
+	if err := admitFile(dir, 101); err == nil {
+		t.Error("size over the limit accepted")
+	}
+	SetMaxFileSize(0)
+	if err := admitFile(dir, 1<<62); err == nil || !strings.Contains(err.Error(), "free disk space") {
+		t.Errorf("absurd size on unlimited config: err = %v, want free-disk error", err)
+	}
+	if _, err := incomingPath(dir, "../x", 1); err != nil {
+		t.Errorf("traversal name should be reduced, not rejected: %v", err)
+	}
+	if _, err := incomingPath(dir, "ok.bin", 1<<62); err == nil {
+		t.Error("incomingPath accepted an unfittable size")
+	}
+}
+
+func TestRecvFileRejectsOversizeAndStaysInSync(t *testing.T) {
+	t.Cleanup(func() { SetMaxFileSize(DefaultMaxFileSize) })
+	SetMaxFileSize(10)
+	dir := t.TempDir()
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	go func() {
+		protocol.SendPacket(b, protocol.MsgFileHeader, protocol.EncodeFileHeader("big.bin", 1000)) //nolint:errcheck
+		protocol.SendPacket(b, protocol.MsgFileData, make([]byte, 1000))                           //nolint:errcheck
+		protocol.SendPacket(b, protocol.MsgFileDone, nil)                                          //nolint:errcheck
+		protocol.SendPacket(b, protocol.MsgCmdInterrupt, nil)                                      //nolint:errcheck
+	}()
+	if _, err := recvFile(a, dir); err == nil || !strings.Contains(err.Error(), "--max-file-size") {
+		t.Fatalf("err = %v, want max-file-size rejection", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "big.bin")); err == nil {
+		t.Fatal("rejected file was created")
+	}
+	if typ, _, err := protocol.ReadPacket(a); err != nil || typ != protocol.MsgCmdInterrupt {
+		t.Fatalf("stream desynced: typ=%d err=%v", typ, err)
+	}
+}

@@ -271,7 +271,7 @@ func recvFile(conn net.Conn, destDir string) (string, error) {
 		return "", err
 	}
 
-	destPath, err := safeDestPath(destDir, name)
+	destPath, err := incomingPath(destDir, name, size)
 	if err != nil {
 		drainFile(conn)
 		return "", fmt.Errorf("rejected %q: %w", name, err)
@@ -293,7 +293,7 @@ func recvFile(conn net.Conn, destDir string) (string, error) {
 
 // receiveUpload handles an incoming file from the client (already past the header).
 func receiveUpload(conn net.Conn, name string, size uint64) {
-	destPath, err := safeDestPath(".", name)
+	destPath, err := incomingPath(".", name, size)
 	if err != nil {
 		drainFile(conn)
 		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck

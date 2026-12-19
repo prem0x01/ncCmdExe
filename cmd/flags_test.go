@@ -261,3 +261,17 @@ func TestSelectMode(t *testing.T) {
 		})
 	}
 }
+
+func TestParseSize(t *testing.T) {
+	ok := map[string]uint64{"0": 0, "123": 123, "1K": 1024, "500m": 500 << 20, "2G": 2 << 30, "1GB": 1 << 30, " 3T ": 3 << 40}
+	for in, want := range ok {
+		if got, err := parseSize(in); err != nil || got != want {
+			t.Errorf("parseSize(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "abc", "-1", "1.5G", "G", "99999999999T"} {
+		if _, err := parseSize(in); err == nil {
+			t.Errorf("parseSize(%q) succeeded, want error", in)
+		}
+	}
+}

@@ -34,6 +34,8 @@ var (
 	timeout    int
 	keepAlive  bool
 	onceFlag   bool // server: exit after the first connection (--once)
+	maxConns   int
+	maxFileStr string
 	streaming  bool
 	execMode   bool   // framed exec REPL  (server: --exec-mode  client: --exec-mode)
 	ttyMode    bool   // full PTY remote shell (server: serve PTY  client: attach with raw terminal)
@@ -229,6 +231,8 @@ func init() {
 	f.BoolVarP(&udp, "udp", "u", false, "Use UDP instead of TCP")
 	f.IntVarP(&timeout, "timeout", "t", 5, "Connection / scan timeout in seconds")
 	f.BoolVarP(&keepAlive, "keep-alive", "k", false, "Enable TCP keep-alive")
+	f.IntVar(&maxConns, "max-conns", 0, "Server: maximum simultaneous connections (0 = unlimited)")
+	f.StringVar(&maxFileStr, "max-file-size", "1G", "Largest file accepted from a peer, e.g. 500M, 2G (0 = unlimited)")
 	f.BoolVar(&onceFlag, "once", false, "Server (TCP): exit after the first peer that passes --tls/--psk; rejected peers do not count")
 
 	// Transport security
@@ -368,13 +372,21 @@ func handleActions(args []string) error {
 	if err != nil {
 		return err
 	}
+	limit, err := parseSize(maxFileStr)
+	if err != nil {
+		return fmt.Errorf("--max-file-size: %w", err)
+	}
+	core.SetMaxFileSize(limit)
+	if maxConns < 0 {
+		return fmt.Errorf("--max-conns must be >= 0")
+	}
 	if scan && (listen || mode != core.ModeRelay) {
 		return fmt.Errorf("--scan cannot be combined with --listen or a mode flag")
 	}
 
 	switch {
 	case listen:
-		cfg := core.ServerConfig{Port: port, UDP: udp, KeepAlive: keepAlive, Once: onceFlag, Mode: mode, Command: execute, Security: sec}
+		cfg := core.ServerConfig{Port: port, UDP: udp, KeepAlive: keepAlive, Once: onceFlag, MaxConns: maxConns, Mode: mode, Command: execute, Security: sec}
 		if mode == core.ModeStream {
 			opts, err := prepareStreamOptions(captureDisplay, captureRegion, captureScale, utils.ActiveDisplayCount())
 			if err != nil {
@@ -413,4 +425,35 @@ func handleActions(args []string) error {
 	}
 
 	return nil
+}
+
+// parseSize parses a byte count with an optional K/M/G/T suffix (powers of
+// 1024), e.g. "500M". "0" means no limit.
+func parseSize(s string) (uint64, error) {
+	s = strings.TrimSpace(strings.ToUpper(s))
+	s = strings.TrimSuffix(s, "B")
+	mult := uint64(1)
+	if n := len(s); n > 0 {
+		switch s[n-1] {
+		case 'K':
+			mult = 1 << 10
+		case 'M':
+			mult = 1 << 20
+		case 'G':
+			mult = 1 << 30
+		case 'T':
+			mult = 1 << 40
+		}
+		if mult != 1 {
+			s = s[:n-1]
+		}
+	}
+	v, err := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid size %q", s)
+	}
+	if v != 0 && v > ^uint64(0)/mult {
+		return 0, fmt.Errorf("size too large")
+	}
+	return v * mult, nil
 }
