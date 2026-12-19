@@ -5,6 +5,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/prem0x01/ncCmdExe/internal/protocol"
@@ -195,5 +197,28 @@ func TestSplitArgs(t *testing.T) {
 				t.Errorf("splitArgs(%q)[%d] = %q, want %q", tc.in, i, got[i], tc.want[i])
 			}
 		}
+	}
+}
+
+func TestSplitArgsEmptyQuotedArgs(t *testing.T) {
+	cases := map[string][]string{
+		`sh -c ""`:    {"sh", "-c", ""},
+		`a '' b`:      {"a", "", "b"},
+		`a ""x`:       {"a", "x"},
+		`   `:         nil,
+		``:            nil,
+		`x "a b" 'c'`: {"x", "a b", "c"},
+	}
+	for in, want := range cases {
+		got, err := splitArgs(in)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("splitArgs(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+}
+
+func TestRunCommandEmptyReportsEmpty(t *testing.T) {
+	if out := string(runCommand("   ")); !strings.Contains(out, "empty command") || strings.Contains(out, "<nil>") {
+		t.Fatalf("unexpected output %q", out)
 	}
 }

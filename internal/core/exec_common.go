@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -161,6 +162,8 @@ func envWithCwd(cwd string) []string {
 	return append(env, "PWD="+cwd)
 }
 
+var errEmptyCommand = errors.New("empty command")
+
 // splitArgs splits a shell-like command string into a slice of arguments,
 // honouring single and double quotes. It is not a full POSIX shell parser —
 // it handles the common cases for -e "cmd arg1 arg2" and
@@ -175,6 +178,7 @@ func splitArgs(s string) ([]string, error) {
 	var args []string
 	var cur strings.Builder
 	inSingle, inDouble := false, false
+	started := false // a token is in progress, even if empty ("" or '')
 
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -196,15 +200,19 @@ func splitArgs(s string) ([]string, error) {
 			}
 		case c == '\'':
 			inSingle = true
+			started = true
 		case c == '"':
 			inDouble = true
+			started = true
 		case c == ' ' || c == '\t':
-			if cur.Len() > 0 {
+			if started {
 				args = append(args, cur.String())
 				cur.Reset()
+				started = false
 			}
 		default:
 			cur.WriteByte(c)
+			started = true
 		}
 	}
 
@@ -214,7 +222,7 @@ func splitArgs(s string) ([]string, error) {
 	if inDouble {
 		return nil, fmt.Errorf("unclosed double quote in command")
 	}
-	if cur.Len() > 0 {
+	if started {
 		args = append(args, cur.String())
 	}
 	return args, nil

@@ -229,7 +229,7 @@ func init() {
 	f.BoolVarP(&udp, "udp", "u", false, "Use UDP instead of TCP")
 	f.IntVarP(&timeout, "timeout", "t", 5, "Connection / scan timeout in seconds")
 	f.BoolVarP(&keepAlive, "keep-alive", "k", false, "Enable TCP keep-alive")
-	f.BoolVar(&onceFlag, "once", false, "Server: exit after the first connection is handled")
+	f.BoolVar(&onceFlag, "once", false, "Server (TCP): exit after the first peer that passes --tls/--psk; rejected peers do not count")
 
 	// Transport security
 	f.StringVar(&bindAddr, "bind", "", "Listen address (default: all interfaces; 127.0.0.1 for -e/-s/--exec-mode/--tty)")

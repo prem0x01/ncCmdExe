@@ -1,8 +1,10 @@
 package core
 
 import (
+	"context"
 	"net"
 	"testing"
+	"time"
 )
 
 // handshake runs server and client handshakes over an in-memory pipe and
@@ -106,5 +108,41 @@ func TestBindHostDefaults(t *testing.T) {
 				t.Fatalf("bindHost() = (%q, %v), want (%q, %v)", got, defaulted, tc.want, tc.defaulted)
 			}
 		})
+	}
+}
+
+// A rejected handshake must not count as the connection --once waits for.
+func TestHandleConnectionReportsHandshakeResult(t *testing.T) {
+	srv := NewServer(ServerConfig{Mode: ModeExecute, Command: "echo hi", Security: Security{PSK: "right"}})
+
+	run := func(psk string) bool {
+		a, b := net.Pipe()
+		defer b.Close()
+		res := make(chan bool, 1)
+		go func() { res <- srv.handleConnection(context.Background(), a) }()
+		cl := Security{PSK: psk}
+		if _, err := cl.clientHandshake(b, nil); err != nil && psk == "right" {
+			t.Errorf("client handshake: %v", err)
+		}
+		if psk == "right" {
+			// Read the command output, then hang up so the session ends.
+			buf := make([]byte, 16)
+			b.SetReadDeadline(time.Now().Add(5 * time.Second)) //nolint:errcheck
+			b.Read(buf)                                        //nolint:errcheck
+			b.Close()
+		}
+		select {
+		case ok := <-res:
+			return ok
+		case <-time.After(10 * time.Second):
+			t.Fatal("handleConnection did not return")
+			return false
+		}
+	}
+	if run("wrong") {
+		t.Error("wrong PSK reported as a served connection")
+	}
+	if !run("right") {
+		t.Error("correct PSK not reported as a served connection")
 	}
 }

@@ -124,9 +124,13 @@ func (s *Server) Start() {
 		}
 		fmt.Println(serverStyle.Render(fmt.Sprintf("↳ connection from %s", conn.RemoteAddr())))
 		if s.once {
-			// Handle synchronously then exit — useful for one-shot bind shells.
-			s.handleConnection(ctx, conn)
-			return
+			// Handle synchronously, then exit — but only once a peer got past
+			// the TLS/PSK handshake, so a scanner or a wrong key cannot
+			// consume the one-shot listener.
+			if s.handleConnection(ctx, conn) {
+				return
+			}
+			continue
 		}
 		go s.handleConnection(ctx, conn)
 	}
@@ -202,7 +206,9 @@ func (s *Server) startUDP(ctx context.Context, addr string) {
 
 // ── TCP connection dispatcher ─────────────────────────────────────────────────
 
-func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
+// handleConnection serves one peer. It returns false if the peer was rejected
+// by the TLS/PSK handshake and true once the session actually ran.
+func (s *Server) handleConnection(ctx context.Context, conn net.Conn) bool {
 	defer conn.Close()
 
 	if s.keepAlive {
@@ -217,7 +223,7 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 		secured, err := s.sec.serverHandshake(conn, s.tlsCfg)
 		if err != nil {
 			fmt.Println(srvWarn.Render(fmt.Sprintf("✗ %s rejected: %v", conn.RemoteAddr(), err)))
-			return
+			return false
 		}
 		conn = secured
 	}
@@ -236,6 +242,7 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 	default:
 		s.relay(ctx, conn) // plain relay
 	}
+	return true
 }
 
 // ── screen streaming ──────────────────────────────────────────────────────────
@@ -302,7 +309,10 @@ func (s *Server) streamScreen(ctx context.Context, conn net.Conn) {
 // This is the classic netcat -e behaviour; no framing is used.
 func (s *Server) executeCommand(conn net.Conn, command string) {
 	parts, err := splitArgs(command)
-	if err != nil || len(parts) == 0 {
+	if err == nil && len(parts) == 0 {
+		err = errEmptyCommand
+	}
+	if err != nil {
 		fmt.Fprintf(conn, "[error] bad command: %v\n", err)
 		return
 	}
@@ -335,7 +345,10 @@ func (s *Server) relay(ctx context.Context, conn net.Conn) {
 
 func runCommand(command string) []byte {
 	parts, err := splitArgs(command)
-	if err != nil || len(parts) == 0 {
+	if err == nil && len(parts) == 0 {
+		err = errEmptyCommand
+	}
+	if err != nil {
 		return []byte(fmt.Sprintf("[error] bad command: %v\n", err))
 	}
 	out, err := exec.Command(parts[0], parts[1:]...).CombinedOutput()
