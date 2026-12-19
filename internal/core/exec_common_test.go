@@ -2,12 +2,14 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prem0x01/ncCmdExe/internal/protocol"
 )
@@ -267,5 +269,63 @@ func TestRecvFileRejectsOversizeAndStaysInSync(t *testing.T) {
 	}
 	if typ, _, err := protocol.ReadPacket(a); err != nil || typ != protocol.MsgCmdInterrupt {
 		t.Fatalf("stream desynced: typ=%d err=%v", typ, err)
+	}
+}
+
+func TestDialWithRetry(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close() // nothing listening: first dial is refused
+
+	// Bring the listener back after the first failure; the retry must connect.
+	var retries int
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		l2, err := net.Listen("tcp", addr)
+		if err != nil {
+			return
+		}
+		defer l2.Close()
+		c, _ := l2.Accept()
+		if c != nil {
+			c.Close()
+		}
+		time.Sleep(200 * time.Millisecond)
+	}()
+	conn, err := dialWithRetry(context.Background(), &net.Dialer{Timeout: time.Second}, "tcp", addr, 3,
+		func(int, time.Duration, error) { retries++ })
+	if err != nil {
+		t.Fatalf("dialWithRetry: %v", err)
+	}
+	conn.Close()
+	if retries == 0 {
+		t.Error("expected at least one retry notification")
+	}
+}
+
+func TestDialWithRetryGivesUp(t *testing.T) {
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	addr := ln.Addr().String()
+	ln.Close()
+	calls := 0
+	_, err := dialWithRetry(context.Background(), &net.Dialer{Timeout: time.Second}, "tcp", addr, 0, func(int, time.Duration, error) { calls++ })
+	if err == nil || calls != 0 {
+		t.Fatalf("err=%v calls=%d, want an immediate error with no retries", err, calls)
+	}
+}
+
+func TestDialWithRetryStopsOnCancel(t *testing.T) {
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	addr := ln.Addr().String()
+	ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
+	start := time.Now()
+	_, err := dialWithRetry(ctx, &net.Dialer{Timeout: time.Second}, "tcp", addr, 10, nil)
+	if err == nil || time.Since(start) > 3*time.Second {
+		t.Fatalf("err=%v after %v, want a quick stop on cancel", err, time.Since(start))
 	}
 }

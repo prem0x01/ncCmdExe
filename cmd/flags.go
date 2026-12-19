@@ -38,6 +38,7 @@ var (
 	keepAlive  bool
 	onceFlag   bool // server: exit after the first connection (--once)
 	maxConns   int
+	retries    int
 	maxFileStr string
 	streaming  bool
 	execMode   bool   // framed exec REPL  (server: --exec-mode  client: --exec-mode)
@@ -109,6 +110,9 @@ var rootCmd = &cobra.Command{
 `,
 
 	RunE: func(cmd *cobra.Command, args []string) error {
+		// Flags parsed fine: from here on errors are runtime errors, not
+		// usage mistakes, so don't dump the help text on them.
+		cmd.SilenceUsage = true
 		noAction := computeNoAction()
 
 		if noAction && len(args) == 0 {
@@ -131,7 +135,7 @@ var rootCmd = &cobra.Command{
 func computeNoAction() bool {
 	return !listen && !scan && execute == "" && !shell && !streaming && !execMode && !ttyMode &&
 		uploadFile == "" && !recvFile &&
-		!useTLS && pskFlag == "" && pinFlag == "" && certFile == ""
+		!useTLS && pskFlag == "" && pinFlag == "" && certFile == "" && retries == 0
 }
 
 // resolveTarget picks the connection target: the positional arg takes
@@ -238,6 +242,7 @@ func init() {
 	f.BoolVarP(&udp, "udp", "u", false, "Use UDP instead of TCP")
 	f.IntVarP(&timeout, "timeout", "t", 5, "Connection / scan timeout in seconds")
 	f.BoolVarP(&keepAlive, "keep-alive", "k", false, "Enable TCP keep-alive")
+	f.IntVar(&retries, "retry", 0, "Client: retry a failed connect this many times with exponential backoff")
 	f.IntVar(&maxConns, "max-conns", 0, "Server: maximum simultaneous connections (0 = unlimited)")
 	f.StringVar(&maxFileStr, "max-file-size", "1G", "Largest file accepted from a peer, e.g. 500M, 2G (0 = unlimited)")
 	f.BoolVar(&onceFlag, "once", false, "Server (TCP): exit after the first peer that passes --tls/--psk; rejected peers do not count")
@@ -392,6 +397,9 @@ func handleActions(args []string) error {
 		return fmt.Errorf("--max-file-size: %w", err)
 	}
 	core.SetMaxFileSize(limit)
+	if retries < 0 {
+		return fmt.Errorf("--retry must be >= 0")
+	}
 	if maxConns < 0 {
 		return fmt.Errorf("--max-conns must be >= 0")
 	}
@@ -451,7 +459,7 @@ func handleActions(args []string) error {
 
 	case target != "":
 		core.NewClient(core.ClientConfig{
-			Host: target, Port: port, UDP: udp, Timeout: timeout, KeepAlive: keepAlive,
+			Host: target, Port: port, UDP: udp, Timeout: timeout, KeepAlive: keepAlive, Retries: retries,
 			Mode: mode, SendFile: uploadFile, RecvFile: recvFile, Security: sec,
 		}).Connect()
 

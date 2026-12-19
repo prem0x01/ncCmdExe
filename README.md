@@ -41,6 +41,10 @@ go run main.go [flags/arguments]
 
 ### 🔹 Option 2: Build a binary
 
+`make build` builds with the version stamped in; `make dist` cross-compiles
+Linux, macOS and Windows binaries into `./dist`; `make check` runs what CI runs.
+Or by hand:
+
 ```bash
 go build -o ncCmdExe .
 ./ncCmdExe [flags/arguments]
@@ -119,6 +123,12 @@ Same PTY experience as `--tty`, but launched from the listener side (`-l -s`) in
 Ports are reported `open`, `closed` (actively refused) or `filtered` (timed out),
 each with the measured round-trip time. TCP only. `--version` prints the build
 version; service version detection moved from `-v` to `-V` / `--version-scan`.
+
+### Reconnecting client
+
+```bash
+./ncCmdExe HOST -p 4444 --retry 5     # retry a failed connect: 1s, 2s, 4s, ... (max 30s)
+```
 
 ### Screen streaming
 

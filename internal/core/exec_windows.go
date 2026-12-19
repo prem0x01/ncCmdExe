@@ -5,7 +5,6 @@ package core
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -200,92 +199,4 @@ func cleanEnv() []string {
 		}
 	}
 	return env
-}
-
-func sendFile(conn net.Conn, localPath string) error {
-	f, err := os.Open(localPath)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", localPath, err)
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("stat: %w", err)
-	}
-	hdr := protocol.EncodeFileHeader(info.Name(), uint64(info.Size()))
-	if err := protocol.SendPacket(conn, protocol.MsgFileHeader, hdr); err != nil {
-		return err
-	}
-	buf := make([]byte, 32*1024)
-	for {
-		n, err := f.Read(buf)
-		if n > 0 {
-			if e := protocol.SendPacket(conn, protocol.MsgFileData, buf[:n]); e != nil {
-				return e
-			}
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return protocol.SendPacket(conn, protocol.MsgFileDone, nil)
-}
-
-func recvFile(conn net.Conn, destDir string) (string, error) {
-	msgType, payload, err := protocol.ReadPacket(conn)
-	if err != nil {
-		return "", err
-	}
-	if msgType != protocol.MsgFileHeader {
-		return "", fmt.Errorf("expected file header, got type %d", msgType)
-	}
-	name, size, err := protocol.DecodeFileHeader(payload)
-	if err != nil {
-		return "", err
-	}
-	destPath, err := incomingPath(destDir, name, size)
-	if err != nil {
-		drainFile(conn)
-		return "", fmt.Errorf("rejected %q: %w", name, err)
-	}
-	out, err := os.Create(destPath)
-	if err != nil {
-		return "", err
-	}
-	defer out.Close()
-
-	if _, err := receiveFileBody(conn, out, size); err != nil {
-		out.Close()
-		os.Remove(destPath)
-		return "", err
-	}
-	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
-	return destPath, nil
-}
-
-func receiveUpload(conn net.Conn, name string, size uint64) {
-	destPath, err := incomingPath(".", name, size)
-	if err != nil {
-		drainFile(conn)
-		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
-		return
-	}
-	out, err := os.Create(destPath)
-	if err != nil {
-		drainFile(conn)
-		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
-		return
-	}
-	defer out.Close()
-
-	if _, err := receiveFileBody(conn, out, size); err != nil {
-		out.Close()
-		os.Remove(destPath)
-		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
-		return
-	}
-	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
 }

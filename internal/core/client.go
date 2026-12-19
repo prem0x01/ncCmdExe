@@ -56,6 +56,7 @@ type Client struct {
 	port        int
 	udp         bool
 	timeout     int
+	retries     int
 	keepAlive   bool
 	streaming   bool   // receive MJPEG screen stream
 	execMode    bool   // framed exec REPL
@@ -71,6 +72,7 @@ func NewClient(cfg ClientConfig) *Client {
 		port:        cfg.Port,
 		udp:         cfg.UDP,
 		timeout:     cfg.Timeout,
+		retries:     cfg.Retries,
 		keepAlive:   cfg.KeepAlive,
 		streaming:   cfg.Mode == ModeStream,
 		execMode:    cfg.Mode == ModeExecREPL,
@@ -104,7 +106,9 @@ func (c *Client) Connect() {
 
 	addr := net.JoinHostPort(c.host, strconv.Itoa(c.port))
 	dialer := &net.Dialer{Timeout: time.Duration(c.timeout) * time.Second}
-	conn, err := dialer.DialContext(ctx, proto, addr)
+	conn, err := dialWithRetry(ctx, dialer, proto, addr, c.retries, func(attempt int, wait time.Duration, err error) {
+		fmt.Println(cliInfo.Render(fmt.Sprintf("↻  %s: %v — retry %d/%d in %s", addr, err, attempt, c.retries, wait)))
+	})
 	if err != nil {
 		fmt.Println(cliErr.Render(fmt.Sprintf("✗  %s: %v", addr, err)))
 		return
@@ -645,3 +649,33 @@ const viewerHTML = `<!DOCTYPE html>
 </html>`
 
 var _ = unsafe.Pointer(nil)
+
+// maxRetryWait caps the exponential backoff between dial attempts.
+const maxRetryWait = 30 * time.Second
+
+// dialWithRetry dials, retrying up to retries more times with a doubling wait
+// (1s, 2s, 4s, ... capped at maxRetryWait). It stops early if ctx is cancelled.
+// onRetry, if non-nil, is called before each wait.
+func dialWithRetry(ctx context.Context, d *net.Dialer, network, addr string, retries int, onRetry func(attempt int, wait time.Duration, err error)) (net.Conn, error) {
+	wait := time.Second
+	for attempt := 0; ; attempt++ {
+		conn, err := d.DialContext(ctx, network, addr)
+		if err == nil {
+			return conn, nil
+		}
+		if attempt >= retries || ctx.Err() != nil {
+			return nil, err
+		}
+		if onRetry != nil {
+			onRetry(attempt+1, wait, err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		if wait *= 2; wait > maxRetryWait {
+			wait = maxRetryWait
+		}
+	}
+}

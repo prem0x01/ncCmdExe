@@ -293,3 +293,103 @@ func receiveFileBody(conn net.Conn, w io.Writer, size uint64) (uint64, error) {
 		}
 	}
 }
+
+// sendFile transfers a local file to the remote via the framed protocol.
+func sendFile(conn net.Conn, localPath string) error {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", localPath, err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", localPath, err)
+	}
+
+	// Send header.
+	hdr := protocol.EncodeFileHeader(info.Name(), uint64(info.Size()))
+	if err := protocol.SendPacket(conn, protocol.MsgFileHeader, hdr); err != nil {
+		return err
+	}
+
+	// Stream chunks.
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			if e := protocol.SendPacket(conn, protocol.MsgFileData, buf[:n]); e != nil {
+				return e
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read: %w", err)
+		}
+	}
+
+	// Signal completion.
+	return protocol.SendPacket(conn, protocol.MsgFileDone, nil)
+}
+
+// recvFile receives a file sent by sendFile and writes it to destDir.
+func recvFile(conn net.Conn, destDir string) (string, error) {
+	// First packet must be MsgFileHeader.
+	msgType, payload, err := protocol.ReadPacket(conn)
+	if err != nil {
+		return "", err
+	}
+	if msgType != protocol.MsgFileHeader {
+		return "", fmt.Errorf("expected file header, got type %d", msgType)
+	}
+	name, size, err := protocol.DecodeFileHeader(payload)
+	if err != nil {
+		return "", err
+	}
+
+	destPath, err := incomingPath(destDir, name, size)
+	if err != nil {
+		drainFile(conn)
+		return "", fmt.Errorf("rejected %q: %w", name, err)
+	}
+	out, err := os.Create(destPath)
+	if err != nil {
+		return "", fmt.Errorf("create %s: %w", destPath, err)
+	}
+	defer out.Close()
+
+	if _, err := receiveFileBody(conn, out, size); err != nil {
+		out.Close()
+		os.Remove(destPath)
+		return "", err
+	}
+	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
+	return destPath, nil
+}
+
+// receiveUpload handles an incoming file from the client (already past the header).
+func receiveUpload(conn net.Conn, name string, size uint64) {
+	destPath, err := incomingPath(".", name, size)
+	if err != nil {
+		drainFile(conn)
+		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
+		return
+	}
+	out, err := os.Create(destPath)
+	if err != nil {
+		drainFile(conn)
+		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
+		return
+	}
+	defer out.Close()
+
+	if _, err := receiveFileBody(conn, out, size); err != nil {
+		out.Close()
+		os.Remove(destPath)
+		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
+		return
+	}
+	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
+}

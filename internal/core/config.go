@@ -57,6 +57,7 @@ type ClientConfig struct {
 	UDP       bool
 	Timeout   int // seconds
 	KeepAlive bool
+	Retries   int // extra dial attempts after the first, with exponential backoff
 	Mode      Mode
 	SendFile  string // local path to upload after connecting
 	RecvFile  bool   // receive a file from the server
