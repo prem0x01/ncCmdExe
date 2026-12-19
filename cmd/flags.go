@@ -33,6 +33,7 @@ var (
 	verbose    bool
 	timeout    int
 	keepAlive  bool
+	onceFlag   bool   // server: exit after the first connection (--once)
 	streaming  bool
 	execMode   bool   // framed exec REPL  (server: --exec-mode  client: --exec-mode)
 	ttyMode    bool   // full PTY remote shell (server: serve PTY  client: attach with raw terminal)
@@ -230,7 +231,7 @@ func init() {
 	f.BoolVarP(&keepAlive, "keep-alive", "k", false, "Enable TCP keep-alive")
 
 	// Transport security
-	f.StringVar(&bindAddr, "bind", "", "Listen address (default: all interfaces), e.g. 127.0.0.1")
+	f.StringVar(&bindAddr, "bind", "", "Listen address (default: all interfaces; 127.0.0.1 for -e/-s/--exec-mode/--tty)")
 	f.BoolVar(&useTLS, "tls", false, "Encrypt with TLS (server: self-signed cert unless --cert/--key; TCP only)")
 	f.StringVar(&certFile, "cert", "", "Server TLS certificate (PEM)")
 	f.StringVar(&keyFile, "key", "", "Server TLS private key (PEM)")
@@ -298,7 +299,8 @@ func runTUI(prefillConnect string) {
 		"stream-recv":         core.ModeStream,
 	}
 	if m, ok := srvMode[act.Kind]; ok {
-		core.NewServer(core.ServerConfig{Port: act.Port, Mode: m}).Start()
+		// The TUI has no --bind option, so keep its listen-on-all-interfaces behaviour.
+		core.NewServer(core.ServerConfig{Port: act.Port, Mode: m, Security: core.Security{BindAll: true}}).Start()
 		return
 	}
 	if m, ok := cliMode[act.Kind]; ok {

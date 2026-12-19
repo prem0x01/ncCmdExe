@@ -71,7 +71,11 @@ func (s *Server) Start() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	addr := net.JoinHostPort(s.sec.Bind, strconv.Itoa(s.port))
+	bind, defaulted := s.bindHost()
+	if defaulted {
+		fmt.Println(srvInfo.Render("Command-running mode: listening on loopback only. Use --bind <addr> (e.g. 0.0.0.0) to accept remote connections."))
+	}
+	addr := net.JoinHostPort(bind, strconv.Itoa(s.port))
 	if s.udp {
 		s.startUDP(ctx, addr)
 		return
@@ -120,6 +124,16 @@ func (s *Server) Start() {
 		fmt.Println(serverStyle.Render(fmt.Sprintf("↳ connection from %s", conn.RemoteAddr())))
 		go s.handleConnection(ctx, conn)
 	}
+}
+
+// bindHost returns the host to listen on. An empty --bind means all
+// interfaces, except in command-running modes where it defaults to loopback
+// (defaulted is true then) unless Security.BindAll opts out.
+func (s *Server) bindHost() (host string, defaulted bool) {
+	if s.sec.Bind == "" && s.dangerousMode() && !s.sec.BindAll {
+		return "127.0.0.1", true
+	}
+	return s.sec.Bind, false
 }
 
 // dangerousMode reports whether a connected peer can run commands.

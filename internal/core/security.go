@@ -23,7 +23,8 @@ import (
 // The zero value means "plain TCP, listen on all interfaces", which keeps the
 // classic netcat behaviour.
 type Security struct {
-	Bind     string // listen address (server); empty = all interfaces
+	Bind     string // listen address (server); empty = all interfaces, or loopback in command-running modes
+	BindAll  bool   // server: keep "all interfaces" for an empty Bind even in command-running modes
 	TLS      bool   // wrap the connection in TLS
 	CertFile string // server: PEM certificate (empty = ephemeral self-signed)
 	KeyFile  string // server: PEM private key

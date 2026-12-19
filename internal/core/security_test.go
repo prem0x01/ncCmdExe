@@ -82,3 +82,29 @@ func TestPinnedFingerprintAccepted(t *testing.T) {
 		t.Fatalf("pinned handshake failed: %v", err)
 	}
 }
+
+func TestBindHostDefaults(t *testing.T) {
+	cases := []struct {
+		name      string
+		cfg       ServerConfig
+		want      string
+		defaulted bool
+	}{
+		{"relay all interfaces", ServerConfig{Mode: ModeRelay}, "", false},
+		{"stream all interfaces", ServerConfig{Mode: ModeStream}, "", false},
+		{"shell loopback", ServerConfig{Mode: ModeShell}, "127.0.0.1", true},
+		{"exec-mode loopback", ServerConfig{Mode: ModeExecREPL}, "127.0.0.1", true},
+		{"tty loopback", ServerConfig{Mode: ModeTTY}, "127.0.0.1", true},
+		{"execute loopback", ServerConfig{Mode: ModeExecute, Command: "id"}, "127.0.0.1", true},
+		{"explicit bind wins", ServerConfig{Mode: ModeShell, Security: Security{Bind: "0.0.0.0"}}, "0.0.0.0", false},
+		{"BindAll opt-out", ServerConfig{Mode: ModeShell, Security: Security{BindAll: true}}, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, defaulted := NewServer(tc.cfg).bindHost()
+			if got != tc.want || defaulted != tc.defaulted {
+				t.Fatalf("bindHost() = (%q, %v), want (%q, %v)", got, defaulted, tc.want, tc.defaulted)
+			}
+		})
+	}
+}
