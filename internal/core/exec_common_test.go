@@ -329,3 +329,28 @@ func TestDialWithRetryStopsOnCancel(t *testing.T) {
 		t.Fatalf("err=%v after %v, want a quick stop on cancel", err, time.Since(start))
 	}
 }
+
+// TestAdmitFileRejectsOversized verifies admitFile rejects files above the limit.
+func TestAdmitFileRejectsOversized(t *testing.T) {
+	orig := maxFileSize.Load()
+	SetMaxFileSize(100)
+	t.Cleanup(func() { SetMaxFileSize(orig) })
+
+	if err := admitFile(t.TempDir(), 101); err == nil {
+		t.Error("admitFile: expected error for oversized file")
+	}
+	if err := admitFile(t.TempDir(), 100); err != nil {
+		t.Errorf("admitFile: unexpected error at exact limit: %v", err)
+	}
+}
+
+// TestAdmitFileAllowsUnlimited verifies that limit=0 means no size cap.
+// Uses a small size so the disk-space check also passes.
+func TestAdmitFileAllowsUnlimited(t *testing.T) {
+	SetMaxFileSize(0)
+	t.Cleanup(func() { SetMaxFileSize(DefaultMaxFileSize) })
+
+	if err := admitFile(t.TempDir(), 1024); err != nil {
+		t.Errorf("admitFile with no limit: unexpected error: %v", err)
+	}
+}

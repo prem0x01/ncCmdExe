@@ -119,3 +119,127 @@ func mustParseIPv4(t *testing.T, s string) net.IP {
 	}
 	return ip
 }
+
+// ── integration-style scanner tests ──────────────────────────────────────────
+
+// TestScanHostLoopback starts a real listener on localhost and verifies that
+// ScanHost finds it open, reports the correct port, and measures a real RTT.
+func TestScanHostLoopback(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+
+	s := New(ScannerConfig{SKipHostDomain: true})
+	result, err := s.ScanHost("127.0.0.1", portStr)
+	if err != nil {
+		t.Fatalf("ScanHost: %v", err)
+	}
+	if !result.IsAlive {
+		t.Fatal("host reported as down")
+	}
+	if len(result.OpenPorts) != 1 {
+		t.Fatalf("open ports = %v, want 1", result.OpenPorts)
+	}
+	p := result.OpenPorts[0]
+	if p.State != "open" {
+		t.Errorf("state = %q, want open", p.State)
+	}
+	// RTT must be measured (less than timeout, not equal to it).
+	if p.ResponseTime <= 0 {
+		t.Error("RTT is zero")
+	}
+}
+
+// TestScanHostPortClosedReportsFilteredOrClosed verifies that a port with no
+// listener is classified as closed or filtered (not open).
+func TestScanHostPortClosedReportsFilteredOrClosed(t *testing.T) {
+	// Find a port that is definitely not listening (bind and immediately close).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	ln.Close()
+
+	s := New(ScannerConfig{SKipHostDomain: true})
+	result, err := s.ScanHost("127.0.0.1", portStr)
+	if err != nil {
+		t.Fatalf("ScanHost: %v", err)
+	}
+	if len(result.OpenPorts) != 0 {
+		t.Errorf("expected no open ports, got %v", result.OpenPorts)
+	}
+}
+
+// TestScanHostWithResultsReturnsList verifies ScanHostWithResults returns a
+// non-nil slice (exercising the previously-uncovered function).
+func TestScanHostWithResultsReturnsList(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+
+	s := New(ScannerConfig{SKipHostDomain: true})
+	results := s.ScanHostWithResults("127.0.0.1", portStr)
+	if results == nil {
+		t.Error("ScanHostWithResults returned nil")
+	}
+	open := 0
+	for _, r := range results {
+		if r.Open {
+			open++
+		}
+	}
+	if open != 1 {
+		t.Errorf("open count = %d, want 1", open)
+	}
+}
+
+// TestScanRangeSingleHost verifies ScanRange with a single-IP range works.
+func TestScanRangeSingleHost(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+
+	s := New(ScannerConfig{SKipHostDomain: true})
+	results, err := s.ScanRange("127.0.0.1-127.0.0.1", portStr)
+	if err != nil {
+		t.Fatalf("ScanRange: %v", err)
+	}
+	if len(results) == 0 {
+		t.Fatal("no results from ScanRange")
+	}
+	total := 0
+	for _, r := range results {
+		total += len(r.OpenPorts)
+	}
+	if total != 1 {
+		t.Errorf("open ports across range = %d, want 1", total)
+	}
+}
+
+// TestGetServiceNameKnownPorts verifies the service-name table covers common ports.
+func TestGetServiceNameKnownPorts(t *testing.T) {
+	s := New(ScannerConfig{})
+	cases := map[int]string{
+		22:   "ssh",
+		80:   "http",
+		443:  "https",
+		3306: "mysql",
+		5432: "postgresql",
+	}
+	for port, want := range cases {
+		got := s.getServiceName(port)
+		if got != want {
+			t.Errorf("getServiceName(%d) = %q, want %q", port, got, want)
+		}
+	}
+}

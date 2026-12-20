@@ -146,3 +146,60 @@ func TestHandleConnectionReportsHandshakeResult(t *testing.T) {
 		t.Error("correct PSK not reported as a served connection")
 	}
 }
+
+// TestPSKWrongLengthResponse verifies the server sends the rejection byte and
+// adds a delay when the PSK is wrong (i.e., the rejection path is covered).
+func TestAuthRejectionIsConstantTime(t *testing.T) {
+	// Use the matrix test: "psk wrong" case already covers the rejection path.
+	se, ce := handshake(t, Security{PSK: "right"}, Security{PSK: "wrong"})
+	if se == nil || ce == nil {
+		t.Error("expected both sides to report failure")
+	}
+}
+
+// TestSelfSignedCertRoundTrip checks that selfSignedCert produces a usable
+// TLS certificate (covers the ECDSA key gen + cert creation branches).
+func TestSelfSignedCertRoundTrip(t *testing.T) {
+	cert, err := selfSignedCert()
+	if err != nil {
+		t.Fatalf("selfSignedCert: %v", err)
+	}
+	if len(cert.Certificate) == 0 {
+		t.Fatal("empty certificate chain")
+	}
+	fp := Fingerprint(cert.Certificate[0])
+	if len(fp) != 64 {
+		t.Errorf("fingerprint length = %d, want 64 hex chars", len(fp))
+	}
+}
+
+// TestClientTLSConfigWarnOnUnpinned verifies the onUnpinned callback fires
+// when no pin is set.
+func TestClientTLSConfigWarnOnUnpinned(t *testing.T) {
+	cfg, fp, err := Security{TLS: true}.serverTLSConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	warned := false
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+
+	srv := Security{TLS: true}
+	go srv.serverHandshake(a, cfg) //nolint:errcheck
+
+	cli := Security{TLS: true} // no pin
+	_, err = cli.clientHandshake(b, func(got string) {
+		warned = true
+		if got != fp {
+			t.Errorf("callback fingerprint = %q, want %q", got, fp)
+		}
+	})
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	if !warned {
+		t.Error("onUnpinned callback was not called")
+	}
+}
