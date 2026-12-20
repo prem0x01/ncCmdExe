@@ -279,3 +279,30 @@ func TestParseSize(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateTransferFlags(t *testing.T) {
+	cases := []struct {
+		name      string
+		upload    string
+		recv      bool
+		mode      core.Mode
+		listening bool
+		wantErr   string
+	}{
+		{"none", "", false, core.ModeRelay, false, ""},
+		{"upload with exec-mode", "f", false, core.ModeExecREPL, false, ""},
+		{"upload without exec-mode", "f", false, core.ModeRelay, false, "requires --exec-mode"},
+		{"upload on a server", "f", false, core.ModeExecREPL, true, "client option"},
+		{"recv is dead", "", true, core.ModeExecREPL, false, "!download"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetFlags(t)
+			uploadFile, recvFile = tc.upload, tc.recv
+			err := validateTransferFlags(tc.mode, tc.listening)
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}

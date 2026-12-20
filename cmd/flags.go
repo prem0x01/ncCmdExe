@@ -396,6 +396,9 @@ func handleActions(args []string) error {
 	if udp && !listen && mode != core.ModeRelay {
 		return fmt.Errorf("--udp client only supports plain relay; %s needs TCP", mode)
 	}
+	if err := validateTransferFlags(mode, listen); err != nil {
+		return err
+	}
 	limit, err := parseSize(maxFileStr)
 	if err != nil {
 		return fmt.Errorf("--max-file-size: %w", err)
@@ -539,6 +542,24 @@ func runZeroIO(target string, listening, scanning bool, mode core.Mode) error {
 	}
 	if len(open) == 0 {
 		os.Exit(1)
+	}
+	return nil
+}
+
+// validateTransferFlags rejects --upload / --recv combinations that cannot work.
+// File transfer only exists inside the exec REPL protocol, and only the client
+// can start an upload.
+func validateTransferFlags(mode core.Mode, listening bool) error {
+	if recvFile {
+		return fmt.Errorf("--recv is not supported: connect with --exec-mode and use  !download <file>  at the prompt")
+	}
+	if uploadFile != "" {
+		switch {
+		case listening:
+			return fmt.Errorf("--upload is a client option; remove --listen (the server accepts uploads in --exec-mode)")
+		case mode != core.ModeExecREPL:
+			return fmt.Errorf("--upload requires --exec-mode")
+		}
 	}
 	return nil
 }

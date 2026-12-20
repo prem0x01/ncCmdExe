@@ -198,6 +198,11 @@ func (c *Client) execREPL(ctx context.Context, conn net.Conn) {
 		cwd = string(p2)
 	}
 
+	// --upload FILE: send it now, then carry on into the REPL.
+	if c.sendFile != "" {
+		c.execUpload(conn, c.sendFile)
+	}
+
 	printHelp := func() {
 		fmt.Println(cliInfo.Render(`
   Built-in client commands:
