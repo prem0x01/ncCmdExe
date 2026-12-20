@@ -4,6 +4,7 @@ package core
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"log"
@@ -13,7 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
-	"strings"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -40,40 +41,63 @@ type Server struct {
 	execute     string // single command to run on connect (-e)
 	shell       bool   // interactive bind shell (-s)
 	keepAlive   bool
+	once        bool // exit after the first connection is handled (--once)
+	maxConns    int  // simultaneous connection cap, 0 = unlimited
 	streaming   bool // screen stream (--stream)
 	execMode    bool // framed exec REPL (--exec-mode)
 	remoteShell bool // full PTY remote-shell with OS handshake (--tty)
 	captureOpts stream.CaptureOptions
+	sec         Security
+	tlsCfg      *tls.Config
 }
 
-// NewServer creates a configured Server.
-func NewServer(port int, udp bool, execute string, shell bool, keepAlive bool, streaming bool, execMode bool) *Server {
+// NewServer creates a Server from cfg.
+func NewServer(cfg ServerConfig) *Server {
 	return &Server{
-		port:      port,
-		udp:       udp,
-		execute:   execute,
-		shell:     shell,
-		keepAlive: keepAlive,
-		streaming: streaming,
-		execMode:  execMode,
+		port:        cfg.Port,
+		udp:         cfg.UDP,
+		execute:     cfg.Command,
+		shell:       cfg.Mode == ModeShell,
+		keepAlive:   cfg.KeepAlive,
+		once:        cfg.Once,
+		maxConns:    cfg.MaxConns,
+		streaming:   cfg.Mode == ModeStream,
+		execMode:    cfg.Mode == ModeExecREPL,
+		remoteShell: cfg.Mode == ModeTTY,
+		captureOpts: cfg.Capture,
+		sec:         cfg.Security,
 	}
 }
-
-// WithRemoteShell enables the full PTY remote-shell mode.
-func (s *Server) WithRemoteShell(v bool) *Server { s.remoteShell = v; return s }
-
-// WithCapture configures what --stream captures and at what resolution.
-func (s *Server) WithCapture(opts stream.CaptureOptions) *Server { s.captureOpts = opts; return s }
 
 // Start begins listening and blocks until SIGINT/SIGTERM.
 func (s *Server) Start() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	addr := fmt.Sprintf(":%d", s.port)
+	bind, defaulted := s.bindHost()
+	if defaulted {
+		fmt.Println(srvInfo.Render("Command-running mode: listening on loopback only. Use --bind <addr> (e.g. 0.0.0.0) to accept remote connections."))
+	}
+	addr := net.JoinHostPort(bind, strconv.Itoa(s.port))
 	if s.udp {
 		s.startUDP(ctx, addr)
 		return
+	}
+
+	if s.sec.TLS {
+		cfg, fp, err := s.sec.serverTLSConfig()
+		if err != nil {
+			log.Fatalf("tls: %v", err)
+		}
+		s.tlsCfg = cfg
+		fmt.Println(srvInfo.Render("TLS enabled. Certificate SHA-256: " + fp))
+		fmt.Println(srvInfo.Render("Clients can verify it with --pin " + fp))
+	}
+	if s.dangerousMode() && s.sec.PSK == "" {
+		fmt.Println(srvWarn.Render("WARNING: this mode gives the peer command execution and no --psk is set; anyone who can reach the port gets a shell."))
+	}
+	if s.dangerousMode() && !s.sec.TLS {
+		fmt.Println(srvWarn.Render("WARNING: traffic is not encrypted (use --tls)."))
 	}
 
 	lc := net.ListenConfig{Control: setReusePort}
@@ -88,6 +112,11 @@ func (s *Server) Start() {
 
 	go func() { <-ctx.Done(); listener.Close() }()
 
+	var slots chan struct{}
+	if s.maxConns > 0 && !s.once {
+		slots = make(chan struct{}, s.maxConns)
+	}
+
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -101,8 +130,45 @@ func (s *Server) Start() {
 			}
 		}
 		fmt.Println(serverStyle.Render(fmt.Sprintf("↳ connection from %s", conn.RemoteAddr())))
-		go s.handleConnection(ctx, conn)
+		if s.once {
+			// Handle synchronously, then exit — but only once a peer got past
+			// the TLS/PSK handshake, so a scanner or a wrong key cannot
+			// consume the one-shot listener.
+			if s.handleConnection(ctx, conn) {
+				return
+			}
+			continue
+		}
+		if slots == nil {
+			go s.handleConnection(ctx, conn)
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+			go func() {
+				defer func() { <-slots }()
+				s.handleConnection(ctx, conn)
+			}()
+		default:
+			fmt.Println(srvWarn.Render(fmt.Sprintf("✗ %s refused: --max-conns %d reached", conn.RemoteAddr(), s.maxConns)))
+			conn.Close()
+		}
 	}
+}
+
+// bindHost returns the host to listen on. An empty --bind means all
+// interfaces, except in command-running modes where it defaults to loopback
+// (defaulted is true then) unless Security.BindAll opts out.
+func (s *Server) bindHost() (host string, defaulted bool) {
+	if s.sec.Bind == "" && s.dangerousMode() && !s.sec.BindAll {
+		return "127.0.0.1", true
+	}
+	return s.sec.Bind, false
+}
+
+// dangerousMode reports whether a connected peer can run commands.
+func (s *Server) dangerousMode() bool {
+	return s.remoteShell || s.execMode || s.shell || s.execute != ""
 }
 
 // activeMode returns a short human-readable mode label.
@@ -160,7 +226,9 @@ func (s *Server) startUDP(ctx context.Context, addr string) {
 
 // ── TCP connection dispatcher ─────────────────────────────────────────────────
 
-func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
+// handleConnection serves one peer. It returns false if the peer was rejected
+// by the TLS/PSK handshake and true once the session actually ran.
+func (s *Server) handleConnection(ctx context.Context, conn net.Conn) bool {
 	defer conn.Close()
 
 	if s.keepAlive {
@@ -170,6 +238,15 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 		}
 	}
 	setNoDelay(conn)
+
+	if s.tlsCfg != nil || s.sec.PSK != "" {
+		secured, err := s.sec.serverHandshake(conn, s.tlsCfg)
+		if err != nil {
+			fmt.Println(srvWarn.Render(fmt.Sprintf("✗ %s rejected: %v", conn.RemoteAddr(), err)))
+			return false
+		}
+		conn = secured
+	}
 
 	switch {
 	case s.remoteShell:
@@ -185,6 +262,7 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 	default:
 		s.relay(ctx, conn) // plain relay
 	}
+	return true
 }
 
 // ── screen streaming ──────────────────────────────────────────────────────────
@@ -250,8 +328,12 @@ func (s *Server) streamScreen(ctx context.Context, conn net.Conn) {
 // executeCommand runs one fixed command, wiring the connection as its I/O.
 // This is the classic netcat -e behaviour; no framing is used.
 func (s *Server) executeCommand(conn net.Conn, command string) {
-	parts := strings.Fields(command)
-	if len(parts) == 0 {
+	parts, err := splitArgs(command)
+	if err == nil && len(parts) == 0 {
+		err = errEmptyCommand
+	}
+	if err != nil {
+		fmt.Fprintf(conn, "[error] bad command: %v\n", err)
 		return
 	}
 	cmd := exec.Command(parts[0], parts[1:]...)
@@ -268,23 +350,26 @@ func (s *Server) executeCommand(conn net.Conn, command string) {
 
 func (s *Server) relay(ctx context.Context, conn net.Conn) {
 	const bufSize = 64 * 1024
-	done := make(chan struct{})
 	go func() {
 		buf := make([]byte, bufSize)
 		io.CopyBuffer(conn, os.Stdin, buf) //nolint:errcheck
-		close(done)
 	}()
 	buf := make([]byte, bufSize)
 	io.CopyBuffer(os.Stdout, conn, buf) //nolint:errcheck
-	<-done
+	// Return as soon as the peer is gone. Waiting for stdin to reach EOF would
+	// keep this session (and its --max-conns slot, or --once) alive forever on
+	// a terminal; the stdin reader exits on its next failed write.
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
 func runCommand(command string) []byte {
-	parts := strings.Fields(command)
-	if len(parts) == 0 {
-		return nil
+	parts, err := splitArgs(command)
+	if err == nil && len(parts) == 0 {
+		err = errEmptyCommand
+	}
+	if err != nil {
+		return []byte(fmt.Sprintf("[error] bad command: %v\n", err))
 	}
 	out, err := exec.Command(parts[0], parts[1:]...).CombinedOutput()
 	if err != nil {

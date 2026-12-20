@@ -8,6 +8,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -23,14 +24,14 @@ const (
 	MsgFrame uint8 = 0x01 // JPEG frame
 
 	// Remote execution (interactive shell / exec)
-	MsgData     uint8 = 0x10 // stdin/stdout/stderr bytes
-	MsgResize   uint8 = 0x11 // terminal resize  [rows uint16 BE][cols uint16 BE]
-	MsgCmdRun   uint8 = 0x12 // run a command    [NUL-terminated command string]
-	MsgCmdExit  uint8 = 0x13 // command finished [exit-code uint32 BE]
-	MsgCmdReady      uint8 = 0x14 // server ready for commands (sent after connect)
-	MsgSysInfo       uint8 = 0x15 // OS/shell info [key=value\n...]
-	MsgCmdInterrupt  uint8 = 0x16 // client → server: kill running command (Ctrl+C)
-	MsgCwd           uint8 = 0x17 // server → client: current working directory
+	MsgData         uint8 = 0x10 // stdin/stdout/stderr bytes
+	MsgResize       uint8 = 0x11 // terminal resize  [rows uint16 BE][cols uint16 BE]
+	MsgCmdRun       uint8 = 0x12 // run a command    [NUL-terminated command string]
+	MsgCmdExit      uint8 = 0x13 // command finished [exit-code uint32 BE]
+	MsgCmdReady     uint8 = 0x14 // server ready for commands (sent after connect)
+	MsgSysInfo      uint8 = 0x15 // OS/shell info [key=value\n...]
+	MsgCmdInterrupt uint8 = 0x16 // client → server: kill running command (Ctrl+C)
+	MsgCwd          uint8 = 0x17 // server → client: current working directory
 
 	// File transfer
 	MsgFileHeader uint8 = 0x20 // start of file    [uint32 name-len][name][uint64 size BE]
@@ -42,9 +43,30 @@ const (
 
 // ── Framing constants ────────────────────────────────────────────────────────
 
-// MaxPayload is the largest single payload accepted (64 MiB).
-// Guards against malicious / corrupted length fields.
-const MaxPayload = 64 << 20 // 64 MiB
+// Payload size limits. ReadPacket rejects a frame whose declared length
+// exceeds the limit for its type, so a peer cannot make the receiver allocate
+// or buffer arbitrary amounts.
+const (
+	// MaxControlPayload bounds every frame type not listed below (commands,
+	// relay text, file chunks, headers, resize, ...).
+	MaxControlPayload = 1 << 20 // 1 MiB
+	// MaxFramePayload bounds a MsgFrame (one JPEG screen frame).
+	MaxFramePayload = 16 << 20 // 16 MiB
+	// MaxPayload is the largest limit of any type.
+	MaxPayload = MaxFramePayload
+)
+
+// MaxPayloadFor returns the payload limit for a frame type.
+func MaxPayloadFor(msgType uint8) uint32 {
+	if msgType == MsgFrame {
+		return MaxFramePayload
+	}
+	return MaxControlPayload
+}
+
+// readChunk is how much ReadPacket grows its buffer per step, so memory use
+// tracks bytes actually received rather than the length the peer claims.
+const readChunk = 64 << 10
 
 const headerSize = 5 // 1 type + 4 length
 
@@ -68,13 +90,24 @@ func ReadPacket(r io.Reader) (uint8, []byte, error) {
 	}
 	msgType := hdr[0]
 	length := binary.BigEndian.Uint32(hdr[1:])
-	if length > MaxPayload {
-		return 0, nil, fmt.Errorf("payload too large: %d (max %d)", length, MaxPayload)
+	if limit := MaxPayloadFor(msgType); length > limit {
+		return 0, nil, fmt.Errorf("payload too large: %d (max %d for type 0x%02x)", length, limit, msgType)
 	}
-	payload := make([]byte, length)
-	if _, err := io.ReadFull(r, payload); err != nil {
+	if length <= readChunk {
+		payload := make([]byte, length)
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return 0, nil, err
+		}
+		return msgType, payload, nil
+	}
+	var buf bytes.Buffer
+	if _, err := io.CopyN(&buf, r, int64(length)); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return 0, nil, err
 	}
+	payload := buf.Bytes()
 	return msgType, payload, nil
 }
 
@@ -126,11 +159,13 @@ func DecodeFileHeader(p []byte) (name string, size uint64, err error) {
 	if len(p) < 4 {
 		return "", 0, fmt.Errorf("file header too short")
 	}
-	nameLen := int(binary.BigEndian.Uint32(p[0:]))
-	if len(p) < 4+nameLen+8 {
+	// uint64 arithmetic: int(uint32) + 12 overflows on 32-bit platforms.
+	nameLen := uint64(binary.BigEndian.Uint32(p[0:]))
+	if uint64(len(p)) < 4+nameLen+8 {
 		return "", 0, fmt.Errorf("file header truncated")
 	}
-	name = string(p[4 : 4+nameLen])
-	size = binary.BigEndian.Uint64(p[4+nameLen:])
+	end := 4 + int(nameLen)
+	name = string(p[4:end])
+	size = binary.BigEndian.Uint64(p[end:])
 	return name, size, nil
 }

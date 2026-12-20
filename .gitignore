@@ -9,6 +9,8 @@ coverage.*
 
 # Captured screenshots (TakeScreenShot output)
 screenshot-*.png
+# Desktop screenshots from stream testing (may show private windows/tabs)
+assets/test*.png
 
 # Editor / OS cruft
 .DS_Store

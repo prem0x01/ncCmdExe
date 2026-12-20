@@ -2,7 +2,10 @@ package cmd
 
 import (
 	"image"
+	"strings"
 	"testing"
+
+	"github.com/prem0x01/ncCmdExe/internal/core"
 )
 
 // resetFlags restores every mode-selecting package var to its zero value
@@ -14,11 +17,18 @@ func resetFlags(t *testing.T) {
 		listen = false
 		scan = false
 		execute = ""
+		shell = false
 		streaming = false
 		execMode = false
 		ttyMode = false
 		uploadFile = ""
 		recvFile = false
+		useTLS = false
+		pskFlag = ""
+		pinFlag = ""
+		certFile = ""
+		retries = 0
+		zeroIO = false
 	})
 }
 
@@ -33,9 +43,15 @@ func TestComputeNoActionAllFlagsSelectAnAction(t *testing.T) {
 		{"listen", func() { listen = true }},
 		{"scan", func() { scan = true }},
 		{"execute", func() { execute = "whoami" }},
+		{"shell", func() { shell = true }},
 		{"streaming", func() { streaming = true }},
 		{"execMode", func() { execMode = true }},
 		{"ttyMode", func() { ttyMode = true }},
+		{"tls", func() { useTLS = true }},
+		{"retry", func() { retries = 2 }},
+		{"zeroIO", func() { zeroIO = true }},
+		{"psk", func() { pskFlag = "x" }},
+		{"pin", func() { pinFlag = "ab" }},
 		{"uploadFile", func() { uploadFile = "file.txt" }},
 		{"recvFile", func() { recvFile = true }},
 	}
@@ -213,5 +229,80 @@ func TestResolveCaptureOptionsWithRegion(t *testing.T) {
 func TestResolveCaptureOptionsInvalidRegion(t *testing.T) {
 	if _, err := resolveCaptureOptions(0, "not-a-region", 0); err == nil {
 		t.Error("expected error for invalid region, got nil")
+	}
+}
+
+func TestSelectMode(t *testing.T) {
+	cases := []struct {
+		name    string
+		set     func()
+		want    core.Mode
+		wantErr string
+	}{
+		{"none", func() {}, core.ModeRelay, ""},
+		{"execute", func() { execute = "id" }, core.ModeExecute, ""},
+		{"shell", func() { shell = true }, core.ModeShell, ""},
+		{"exec-mode", func() { execMode = true }, core.ModeExecREPL, ""},
+		{"tty", func() { ttyMode = true }, core.ModeTTY, ""},
+		{"stream", func() { streaming = true }, core.ModeStream, ""},
+		{"tty+stream", func() { ttyMode = true; streaming = true }, core.ModeRelay, "--tty, --stream"},
+		{"execute+shell", func() { execute = "id"; shell = true }, core.ModeRelay, "--execute, --shell"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetFlags(t)
+			tc.set()
+			got, err := selectMode()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("got (%v, %v), want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseSize(t *testing.T) {
+	ok := map[string]uint64{"0": 0, "123": 123, "1K": 1024, "500m": 500 << 20, "2G": 2 << 30, "1GB": 1 << 30, " 3T ": 3 << 40}
+	for in, want := range ok {
+		if got, err := parseSize(in); err != nil || got != want {
+			t.Errorf("parseSize(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "abc", "-1", "1.5G", "G", "99999999999T"} {
+		if _, err := parseSize(in); err == nil {
+			t.Errorf("parseSize(%q) succeeded, want error", in)
+		}
+	}
+}
+
+func TestValidateTransferFlags(t *testing.T) {
+	cases := []struct {
+		name      string
+		upload    string
+		recv      bool
+		mode      core.Mode
+		listening bool
+		wantErr   string
+	}{
+		{"none", "", false, core.ModeRelay, false, ""},
+		{"upload with exec-mode", "f", false, core.ModeExecREPL, false, ""},
+		{"upload without exec-mode", "f", false, core.ModeRelay, false, "requires --exec-mode"},
+		{"upload on a server", "f", false, core.ModeExecREPL, true, "client option"},
+		{"recv is dead", "", true, core.ModeExecREPL, false, "!download"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetFlags(t)
+			uploadFile, recvFile = tc.upload, tc.recv
+			err := validateTransferFlags(tc.mode, tc.listening)
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+			}
+		})
 	}
 }

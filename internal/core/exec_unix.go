@@ -5,7 +5,6 @@ package core
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -122,7 +121,7 @@ func runSingleCommand(ctx context.Context, conn net.Conn, command, cwd string) (
 	if dir, ok := parseCD(command, cwd); ok {
 		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 			msg := "cd: " + dir + ": no such directory\n"
-			protocol.SendPacket(conn, protocol.MsgData, []byte(msg))   //nolint:errcheck
+			protocol.SendPacket(conn, protocol.MsgData, []byte(msg))                   //nolint:errcheck
 			protocol.SendPacket(conn, protocol.MsgCmdExit, protocol.EncodeExitCode(1)) //nolint:errcheck
 			return
 		}
@@ -141,7 +140,7 @@ func runSingleCommand(ctx context.Context, conn net.Conn, command, cwd string) (
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		protocol.SendPacket(conn, protocol.MsgData, []byte(fmt.Sprintf("pipe error: %v\n", err))) //nolint:errcheck
-		protocol.SendPacket(conn, protocol.MsgCmdExit, protocol.EncodeExitCode(1))                 //nolint:errcheck
+		protocol.SendPacket(conn, protocol.MsgCmdExit, protocol.EncodeExitCode(1))                //nolint:errcheck
 		return
 	}
 	cmd.Stdout = pw
@@ -212,126 +211,4 @@ func cleanEnv() []string {
 		env = append(env, "TERM=xterm-256color")
 	}
 	return env
-}
-
-
-// sendFile transfers a local file to the remote via the framed protocol.
-func sendFile(conn net.Conn, localPath string) error {
-	f, err := os.Open(localPath)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", localPath, err)
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("stat %s: %w", localPath, err)
-	}
-
-	// Send header.
-	hdr := protocol.EncodeFileHeader(info.Name(), uint64(info.Size()))
-	if err := protocol.SendPacket(conn, protocol.MsgFileHeader, hdr); err != nil {
-		return err
-	}
-
-	// Stream chunks.
-	buf := make([]byte, 32*1024)
-	sent := int64(0)
-	for {
-		n, err := f.Read(buf)
-		if n > 0 {
-			if e := protocol.SendPacket(conn, protocol.MsgFileData, buf[:n]); e != nil {
-				return e
-			}
-			sent += int64(n)
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("read: %w", err)
-		}
-	}
-
-	// Signal completion.
-	return protocol.SendPacket(conn, protocol.MsgFileDone, nil)
-}
-
-// recvFile receives a file sent by sendFile and writes it to destDir.
-func recvFile(conn net.Conn, destDir string) (string, error) {
-	// First packet must be MsgFileHeader.
-	msgType, payload, err := protocol.ReadPacket(conn)
-	if err != nil {
-		return "", err
-	}
-	if msgType != protocol.MsgFileHeader {
-		return "", fmt.Errorf("expected file header, got type %d", msgType)
-	}
-	name, size, err := protocol.DecodeFileHeader(payload)
-	if err != nil {
-		return "", err
-	}
-
-	destPath := fmt.Sprintf("%s/%s", destDir, name)
-	out, err := os.Create(destPath)
-	if err != nil {
-		return "", fmt.Errorf("create %s: %w", destPath, err)
-	}
-	defer out.Close()
-
-	// Loop until MsgFileDone regardless of the running byte count — stopping
-	// as soon as received >= size would leave the sender's trailing
-	// MsgFileDone frame unconsumed, desyncing the framing for whatever is
-	// read next on this connection.
-	received := uint64(0)
-	for {
-		msgType, payload, err := protocol.ReadPacket(conn)
-		if err != nil {
-			return destPath, err
-		}
-		switch msgType {
-		case protocol.MsgFileData:
-			if _, err := out.Write(payload); err != nil {
-				return destPath, err
-			}
-			received += uint64(len(payload))
-		case protocol.MsgFileDone:
-			goto done
-		case protocol.MsgFileError:
-			return destPath, fmt.Errorf("remote error: %s", string(payload))
-		}
-	}
-done:
-	if received != size {
-		return destPath, fmt.Errorf("incomplete transfer: got %d bytes, expected %d", received, size)
-	}
-	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
-	return destPath, nil
-}
-
-// receiveUpload handles an incoming file from the client (already past the header).
-func receiveUpload(conn net.Conn, name string, size uint64) {
-	out, err := os.Create(name)
-	if err != nil {
-		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
-		return
-	}
-	defer out.Close()
-
-	// See recvFile: must always drain through MsgFileDone, not stop as soon
-	// as the byte count matches, or the trailing frame desyncs the stream.
-	for {
-		msgType, payload, err := protocol.ReadPacket(conn)
-		if err != nil {
-			return
-		}
-		switch msgType {
-		case protocol.MsgFileData:
-			out.Write(payload) //nolint:errcheck
-		case protocol.MsgFileDone:
-			goto done
-		}
-	}
-done:
-	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
 }

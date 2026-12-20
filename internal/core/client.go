@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -52,10 +51,12 @@ var (
 
 // Client holds connection parameters.
 type Client struct {
+	sec         Security
 	host        string
 	port        int
 	udp         bool
 	timeout     int
+	retries     int
 	keepAlive   bool
 	streaming   bool   // receive MJPEG screen stream
 	execMode    bool   // framed exec REPL
@@ -64,27 +65,23 @@ type Client struct {
 	recvFile    bool   // receive a file from server
 }
 
-// NewClient creates a configured Client.
-func NewClient(host string, port int, udp bool, timeout int, keepAlive bool, streaming bool, execMode bool) *Client {
+// NewClient creates a Client from cfg.
+func NewClient(cfg ClientConfig) *Client {
 	return &Client{
-		host:      host,
-		port:      port,
-		udp:       udp,
-		timeout:   timeout,
-		keepAlive: keepAlive,
-		streaming: streaming,
-		execMode:  execMode,
+		host:        cfg.Host,
+		port:        cfg.Port,
+		udp:         cfg.UDP,
+		timeout:     cfg.Timeout,
+		retries:     cfg.Retries,
+		keepAlive:   cfg.KeepAlive,
+		streaming:   cfg.Mode == ModeStream,
+		execMode:    cfg.Mode == ModeExecREPL,
+		remoteShell: cfg.Mode == ModeTTY,
+		sendFile:    cfg.SendFile,
+		recvFile:    cfg.RecvFile,
+		sec:         cfg.Security,
 	}
 }
-
-// WithFileSend sets the local file to upload after connecting.
-func (c *Client) WithFileSend(path string) *Client  { c.sendFile = path; return c }
-
-// WithFileRecv tells the client to receive a file from the server.
-func (c *Client) WithFileRecv(recv bool) *Client { c.recvFile = recv; return c }
-
-// WithRemoteShell enables the full PTY interactive shell mode.
-func (c *Client) WithRemoteShell(v bool) *Client { c.remoteShell = v; return c }
 
 // TestConnection dials and immediately closes.
 func (c *Client) TestConnection() error {
@@ -109,7 +106,9 @@ func (c *Client) Connect() {
 
 	addr := net.JoinHostPort(c.host, strconv.Itoa(c.port))
 	dialer := &net.Dialer{Timeout: time.Duration(c.timeout) * time.Second}
-	conn, err := dialer.DialContext(ctx, proto, addr)
+	conn, err := dialWithRetry(ctx, dialer, proto, addr, c.retries, func(attempt int, wait time.Duration, err error) {
+		fmt.Println(cliInfo.Render(fmt.Sprintf("↻  %s: %v — retry %d/%d in %s", addr, err, attempt, c.retries, wait)))
+	})
 	if err != nil {
 		fmt.Println(cliErr.Render(fmt.Sprintf("✗  %s: %v", addr, err)))
 		return
@@ -123,6 +122,17 @@ func (c *Client) Connect() {
 		}
 	}
 	setNoDelay(conn)
+
+	if c.sec.TLS || c.sec.PSK != "" {
+		secured, err := c.sec.clientHandshake(conn, func(fp string) {
+			fmt.Println(cliInfo.Render("⚠  server certificate not pinned (SHA-256 " + fp + "); use --pin to prevent MITM"))
+		})
+		if err != nil {
+			fmt.Println(cliErr.Render(fmt.Sprintf("✗  %s: %v", addr, err)))
+			return
+		}
+		conn = secured
+	}
 
 	fmt.Println(clientStyle.Render(fmt.Sprintf("✔  Connected to %s://%s", proto, addr)))
 
@@ -186,6 +196,11 @@ func (c *Client) execREPL(ctx context.Context, conn net.Conn) {
 	cwd := ""
 	if typ2, p2, err2 := protocol.ReadPacket(conn); err2 == nil && typ2 == protocol.MsgCwd {
 		cwd = string(p2)
+	}
+
+	// --upload FILE: send it now, then carry on into the REPL.
+	if c.sendFile != "" {
+		c.execUpload(conn, c.sendFile)
 	}
 
 	printHelp := func() {
@@ -355,36 +370,27 @@ func (c *Client) execDownload(conn net.Conn, remoteName string) {
 
 // receiveFileInline saves a file transfer that arrives mid-REPL.
 func (c *Client) receiveFileInline(conn net.Conn, name string, size uint64) {
-	dest := filepath.Join(".", name)
+	dest, err := incomingPath(".", name, size)
+	if err != nil {
+		drainFile(conn)
+		fmt.Println(cliErr.Render(fmt.Sprintf("rejected file name %q: %v", name, err)))
+		return
+	}
 	out, err := os.Create(dest)
 	if err != nil {
+		drainFile(conn)
 		fmt.Println(cliErr.Render(fmt.Sprintf("create %s: %v", dest, err)))
 		return
 	}
 	defer out.Close()
 
-	// Loop until MsgFileDone regardless of the running byte count — see
-	// recvFile in exec_unix.go for why stopping at received>=size early
-	// leaves the trailing MsgFileDone frame unconsumed on the wire.
-	received := uint64(0)
-	for {
-		msgType, payload, err := protocol.ReadPacket(conn)
-		if err != nil {
-			fmt.Println(cliErr.Render(fmt.Sprintf("recv: %v", err)))
-			return
-		}
-		switch msgType {
-		case protocol.MsgFileData:
-			out.Write(payload) //nolint:errcheck
-			received += uint64(len(payload))
-		case protocol.MsgFileDone:
-			goto done
-		case protocol.MsgFileError:
-			fmt.Println(cliErr.Render(fmt.Sprintf("remote error: %s", string(payload))))
-			return
-		}
+	received, err := receiveFileBody(&connSource{conn}, out, size)
+	if err != nil {
+		out.Close()
+		os.Remove(dest)
+		fmt.Println(cliErr.Render(fmt.Sprintf("recv: %v", err)))
+		return
 	}
-done:
 	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
 	fmt.Println(clientStyle.Render(fmt.Sprintf("✔  Saved %s (%d bytes)", dest, received)))
 }
@@ -648,3 +654,33 @@ const viewerHTML = `<!DOCTYPE html>
 </html>`
 
 var _ = unsafe.Pointer(nil)
+
+// maxRetryWait caps the exponential backoff between dial attempts.
+const maxRetryWait = 30 * time.Second
+
+// dialWithRetry dials, retrying up to retries more times with a doubling wait
+// (1s, 2s, 4s, ... capped at maxRetryWait). It stops early if ctx is cancelled.
+// onRetry, if non-nil, is called before each wait.
+func dialWithRetry(ctx context.Context, d *net.Dialer, network, addr string, retries int, onRetry func(attempt int, wait time.Duration, err error)) (net.Conn, error) {
+	wait := time.Second
+	for attempt := 0; ; attempt++ {
+		conn, err := d.DialContext(ctx, network, addr)
+		if err == nil {
+			return conn, nil
+		}
+		if attempt >= retries || ctx.Err() != nil {
+			return nil, err
+		}
+		if onRetry != nil {
+			onRetry(attempt+1, wait, err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		if wait *= 2; wait > maxRetryWait {
+			wait = maxRetryWait
+		}
+	}
+}

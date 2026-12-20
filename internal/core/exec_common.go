@@ -2,6 +2,9 @@ package core
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -18,6 +21,14 @@ import (
 // incoming. This means interrupt messages are processed even while a command
 // is blocking inside runSingleCommand — the interrupt watcher cancels the
 // command's context, which kills the process group.
+// pkt is a typed packet that the reader goroutine passes through the
+// incoming channel in remoteExecServer. It is package-level so that
+// chanPacketSource can reference its type.
+type pkt struct {
+	typ     uint8
+	payload []byte
+}
+
 func remoteExecServer(conn net.Conn) {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -25,14 +36,9 @@ func remoteExecServer(conn net.Conn) {
 	}
 
 	protocol.SendPacket(conn, protocol.MsgCmdReady, []byte("ncCmdExe exec server ready\n")) //nolint:errcheck
-	protocol.SendPacket(conn, protocol.MsgCwd, []byte(cwd))                                  //nolint:errcheck
+	protocol.SendPacket(conn, protocol.MsgCwd, []byte(cwd))                                 //nolint:errcheck
 
-	type pkt struct {
-		typ     uint8
-		payload []byte
-	}
-
-	incoming    := make(chan pkt, 8)
+	incoming := make(chan pkt, 8)
 	interruptCh := make(chan struct{}, 1)
 
 	// Single reader — routes interrupts separately so they're never queued
@@ -61,7 +67,7 @@ func remoteExecServer(conn net.Conn) {
 		cancel context.CancelFunc
 	)
 	setCancel := func(c context.CancelFunc) { mu.Lock(); cancel = c; mu.Unlock() }
-	interrupt  := func() {
+	interrupt := func() {
 		mu.Lock()
 		if cancel != nil {
 			cancel()
@@ -109,7 +115,11 @@ func remoteExecServer(conn net.Conn) {
 		case protocol.MsgFileHeader:
 			name, size, err := protocol.DecodeFileHeader(m.payload)
 			if err == nil {
-				receiveUpload(conn, name, size)
+				// The reader goroutine already consumed the file data/done
+				// frames from conn into the incoming channel. Use a
+				// chanPacketSource so receiveFileBody reads from the channel
+				// rather than conn directly (which would deadlock).
+				receiveUpload(conn, name, size, &chanPacketSource{ch: incoming})
 			}
 		}
 	}
@@ -157,4 +167,276 @@ func envWithCwd(cwd string) []string {
 		}
 	}
 	return append(env, "PWD="+cwd)
+}
+
+var errEmptyCommand = errors.New("empty command")
+
+// splitArgs splits a shell-like command string into a slice of arguments,
+// honouring single and double quotes. It is not a full POSIX shell parser —
+// it handles the common cases for -e "cmd arg1 arg2" and
+// -e "sh -c 'a b c'" without requiring a CGO dependency.
+//
+// Rules:
+//   - Tokens are separated by unquoted whitespace.
+//   - 'single-quoted' text is literal (no escapes).
+//   - "double-quoted" text honours \" and \\ but nothing else.
+//   - Unclosed quotes return an error.
+func splitArgs(s string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inSingle, inDouble := false, false
+	started := false // a token is in progress, even if empty ("" or '')
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case inSingle:
+			if c == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(c)
+			}
+		case inDouble:
+			if c == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+				i++
+				cur.WriteByte(s[i])
+			} else if c == '"' {
+				inDouble = false
+			} else {
+				cur.WriteByte(c)
+			}
+		case c == '\'':
+			inSingle = true
+			started = true
+		case c == '"':
+			inDouble = true
+			started = true
+		case c == ' ' || c == '\t':
+			if started {
+				args = append(args, cur.String())
+				cur.Reset()
+				started = false
+			}
+		default:
+			cur.WriteByte(c)
+			started = true
+		}
+	}
+
+	if inSingle {
+		return nil, fmt.Errorf("unclosed single quote in command")
+	}
+	if inDouble {
+		return nil, fmt.Errorf("unclosed double quote in command")
+	}
+	if started {
+		args = append(args, cur.String())
+	}
+	return args, nil
+}
+
+// safeDestPath maps a peer-supplied file name to a path inside dir. Only the
+// final path element of name is used, so "../../x", "/etc/passwd" and
+// "..\\x" cannot escape dir. Names that reduce to nothing are rejected.
+func safeDestPath(dir, name string) (string, error) {
+	name = strings.ReplaceAll(name, "\\", "/")
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		name = name[i+1:]
+	}
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, 0) {
+		return "", fmt.Errorf("invalid file name")
+	}
+	return filepath.Join(dir, name), nil
+}
+
+// drainFile consumes frames up to and including MsgFileDone so a rejected
+// transfer does not leave file data on the wire to desync later reads.
+func drainFile(conn net.Conn) {
+	for {
+		typ, _, err := protocol.ReadPacket(conn)
+		if err != nil || typ == protocol.MsgFileDone || typ == protocol.MsgFileError {
+			return
+		}
+	}
+}
+
+// packetSource is anything that can yield (msgType, payload, error) triples.
+// net.Conn (via protocol.ReadPacket) and chanPacketSource both satisfy it.
+type packetSource interface {
+	readPacket() (uint8, []byte, error)
+}
+
+// connSource wraps a net.Conn to satisfy packetSource.
+type connSource struct{ c net.Conn }
+
+func (s *connSource) readPacket() (uint8, []byte, error) { return protocol.ReadPacket(s.c) }
+
+// chanPacketSource replays frames that the reader goroutine already read from
+// the connection and queued in the incoming channel. Used for uploads in
+// exec-REPL mode so receiveFileBody does not read directly from conn
+// (which would deadlock because the goroutine already consumed those frames).
+type chanPacketSource struct{ ch <-chan pkt }
+
+func (s *chanPacketSource) readPacket() (uint8, []byte, error) {
+	f, ok := <-s.ch
+	if !ok {
+		return 0, nil, fmt.Errorf("connection closed")
+	}
+	return f.typ, f.payload, nil
+}
+
+// receiveFileBody copies MsgFileData frames into w until MsgFileDone. It never
+// writes more than size bytes: a peer that sends past its declared size fails
+// the transfer, and the remaining frames are still consumed so the stream
+// stays in sync. It also fails when fewer than size bytes arrive. It returns
+// the number of bytes written.
+func receiveFileBody(src packetSource, w io.Writer, size uint64) (uint64, error) {
+	var received uint64
+	var failure error
+	for {
+		typ, payload, err := src.readPacket()
+		if err != nil {
+			return received, err
+		}
+		switch typ {
+		case protocol.MsgFileData:
+			if failure != nil {
+				continue
+			}
+			if uint64(len(payload)) > size-received {
+				failure = fmt.Errorf("peer sent more than the declared %d bytes", size)
+				continue
+			}
+			if _, err := w.Write(payload); err != nil {
+				failure = err
+				continue
+			}
+			received += uint64(len(payload))
+		case protocol.MsgFileDone:
+			if failure != nil {
+				return received, failure
+			}
+			if received != size {
+				return received, fmt.Errorf("incomplete transfer: got %d bytes, expected %d", received, size)
+			}
+			return received, nil
+		case protocol.MsgFileError:
+			return received, fmt.Errorf("remote error: %s", string(payload))
+		}
+	}
+}
+
+// sendFile transfers a local file to the remote via the framed protocol.
+func sendFile(conn net.Conn, localPath string) error {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", localPath, err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", localPath, err)
+	}
+
+	// Send header.
+	hdr := protocol.EncodeFileHeader(info.Name(), uint64(info.Size()))
+	if err := protocol.SendPacket(conn, protocol.MsgFileHeader, hdr); err != nil {
+		return err
+	}
+
+	// Stream chunks.
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			if e := protocol.SendPacket(conn, protocol.MsgFileData, buf[:n]); e != nil {
+				return e
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read: %w", err)
+		}
+	}
+
+	// Signal completion.
+	return protocol.SendPacket(conn, protocol.MsgFileDone, nil)
+}
+
+// recvFile receives a file sent by sendFile and writes it to destDir.
+func recvFile(conn net.Conn, destDir string) (string, error) {
+	// First packet must be MsgFileHeader.
+	msgType, payload, err := protocol.ReadPacket(conn)
+	if err != nil {
+		return "", err
+	}
+	if msgType != protocol.MsgFileHeader {
+		return "", fmt.Errorf("expected file header, got type %d", msgType)
+	}
+	name, size, err := protocol.DecodeFileHeader(payload)
+	if err != nil {
+		return "", err
+	}
+
+	destPath, err := incomingPath(destDir, name, size)
+	if err != nil {
+		drainFile(conn)
+		return "", fmt.Errorf("rejected %q: %w", name, err)
+	}
+	out, err := os.Create(destPath)
+	if err != nil {
+		return "", fmt.Errorf("create %s: %w", destPath, err)
+	}
+	defer out.Close()
+
+	if _, err := receiveFileBody(&connSource{conn}, out, size); err != nil {
+		out.Close()
+		os.Remove(destPath)
+		return "", err
+	}
+	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
+	return destPath, nil
+}
+
+// receiveUpload handles an incoming file from the client (already past the
+// header). src is the frame source for the body — either a connSource (normal
+// file transfer) or a chanPacketSource (exec REPL, where the reader goroutine
+// already buffered the frames into the incoming channel).
+func receiveUpload(conn net.Conn, name string, size uint64, src packetSource) {
+	destPath, err := incomingPath(".", name, size)
+	if err != nil {
+		// Drain remaining frames through the same source so the caller's
+		// stream stays in sync.
+		for {
+			typ, _, rerr := src.readPacket()
+			if rerr != nil || typ == protocol.MsgFileDone || typ == protocol.MsgFileError {
+				break
+			}
+		}
+		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
+		return
+	}
+	out, err := os.Create(destPath)
+	if err != nil {
+		for {
+			typ, _, rerr := src.readPacket()
+			if rerr != nil || typ == protocol.MsgFileDone || typ == protocol.MsgFileError {
+				break
+			}
+		}
+		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
+		return
+	}
+	defer out.Close()
+
+	if _, err := receiveFileBody(src, out, size); err != nil {
+		out.Close()
+		os.Remove(destPath)
+		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
+		return
+	}
+	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
 }

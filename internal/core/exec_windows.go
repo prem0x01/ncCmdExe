@@ -5,7 +5,6 @@ package core
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -135,7 +134,7 @@ func runSingleCommand(ctx context.Context, conn net.Conn, command, cwd string) (
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		protocol.SendPacket(conn, protocol.MsgData, []byte(fmt.Sprintf("pipe error: %v\r\n", err))) //nolint:errcheck
-		protocol.SendPacket(conn, protocol.MsgCmdExit, protocol.EncodeExitCode(1))                   //nolint:errcheck
+		protocol.SendPacket(conn, protocol.MsgCmdExit, protocol.EncodeExitCode(1))                  //nolint:errcheck
 		return
 	}
 	cmd.Stdout = pw
@@ -145,7 +144,7 @@ func runSingleCommand(ctx context.Context, conn net.Conn, command, cwd string) (
 		pw.Close()
 		pr.Close()
 		protocol.SendPacket(conn, protocol.MsgData, []byte(fmt.Sprintf("start error: %v\r\n", err))) //nolint:errcheck
-		protocol.SendPacket(conn, protocol.MsgCmdExit, protocol.EncodeExitCode(1))                    //nolint:errcheck
+		protocol.SendPacket(conn, protocol.MsgCmdExit, protocol.EncodeExitCode(1))                   //nolint:errcheck
 		return
 	}
 	pw.Close()
@@ -200,106 +199,4 @@ func cleanEnv() []string {
 		}
 	}
 	return env
-}
-
-
-func sendFile(conn net.Conn, localPath string) error {
-	f, err := os.Open(localPath)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", localPath, err)
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("stat: %w", err)
-	}
-	hdr := protocol.EncodeFileHeader(info.Name(), uint64(info.Size()))
-	if err := protocol.SendPacket(conn, protocol.MsgFileHeader, hdr); err != nil {
-		return err
-	}
-	buf := make([]byte, 32*1024)
-	for {
-		n, err := f.Read(buf)
-		if n > 0 {
-			if e := protocol.SendPacket(conn, protocol.MsgFileData, buf[:n]); e != nil {
-				return e
-			}
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return protocol.SendPacket(conn, protocol.MsgFileDone, nil)
-}
-
-func recvFile(conn net.Conn, destDir string) (string, error) {
-	msgType, payload, err := protocol.ReadPacket(conn)
-	if err != nil {
-		return "", err
-	}
-	if msgType != protocol.MsgFileHeader {
-		return "", fmt.Errorf("expected file header, got type %d", msgType)
-	}
-	name, size, err := protocol.DecodeFileHeader(payload)
-	if err != nil {
-		return "", err
-	}
-	destPath := destDir + "\\" + name
-	out, err := os.Create(destPath)
-	if err != nil {
-		return "", err
-	}
-	defer out.Close()
-	// See exec_unix.go's recvFile: must always drain through MsgFileDone,
-	// not stop as soon as the byte count matches, or the trailing frame
-	// desyncs the stream for whatever is read next on this connection.
-	received := uint64(0)
-	for {
-		msgType, payload, err := protocol.ReadPacket(conn)
-		if err != nil {
-			return destPath, err
-		}
-		switch msgType {
-		case protocol.MsgFileData:
-			out.Write(payload) //nolint:errcheck
-			received += uint64(len(payload))
-		case protocol.MsgFileDone:
-			goto done
-		case protocol.MsgFileError:
-			return destPath, fmt.Errorf("remote: %s", string(payload))
-		}
-	}
-done:
-	if received != size {
-		return destPath, fmt.Errorf("incomplete transfer: got %d bytes, expected %d", received, size)
-	}
-	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
-	return destPath, nil
-}
-
-func receiveUpload(conn net.Conn, name string, size uint64) {
-	out, err := os.Create(name)
-	if err != nil {
-		protocol.SendPacket(conn, protocol.MsgFileError, []byte(err.Error())) //nolint:errcheck
-		return
-	}
-	defer out.Close()
-	// See recvFile above: must always drain through MsgFileDone.
-	for {
-		msgType, payload, err := protocol.ReadPacket(conn)
-		if err != nil {
-			return
-		}
-		switch msgType {
-		case protocol.MsgFileData:
-			out.Write(payload) //nolint:errcheck
-		case protocol.MsgFileDone:
-			goto done
-		}
-	}
-done:
-	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
 }

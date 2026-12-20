@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"image"
 	"os"
@@ -20,24 +21,41 @@ import (
 // ── flags ─────────────────────────────────────────────────────────────────────
 
 var (
-	listen     bool
-	port       int
-	host       string
-	udp        bool
-	execute    string
-	shell      bool
-	scan       bool
-	scanPorts  string
-	scanRange  string
-	version    bool
-	verbose    bool
-	timeout    int
-	keepAlive  bool
-	streaming  bool
-	execMode   bool   // framed exec REPL  (server: --exec-mode  client: --exec-mode)
-	ttyMode    bool   // full PTY remote shell (server: serve PTY  client: attach with raw terminal)
-	uploadFile string // client: upload this file after connecting
-	recvFile   bool   // client: receive a file from server
+	listen    bool
+	port      int
+	host      string
+	udp       bool
+	execute   string
+	shell     bool
+	scan      bool
+	scanPorts string
+	scanRange string
+	version   bool // service version detection (--version-scan)
+	jsonOut   bool
+	zeroIO    bool
+
+	// Set in RunE: whether -p / --ports were given (not just defaulted).
+	portSetExplicitly, portsSetExplicitly bool
+	workers                               int
+	verbose                               bool
+	timeout                               int
+	keepAlive                             bool
+	onceFlag                              bool // server: exit after the first connection (--once)
+	maxConns                              int
+	retries                               int
+	maxFileStr                            string
+	streaming                             bool
+	execMode                              bool   // framed exec REPL  (server: --exec-mode  client: --exec-mode)
+	ttyMode                               bool   // full PTY remote shell (server: serve PTY  client: attach with raw terminal)
+	uploadFile                            string // client: upload this file after connecting
+	recvFile                              bool   // client: receive a file from server
+
+	bindAddr string
+	useTLS   bool
+	certFile string
+	keyFile  string
+	pskFlag  string
+	pinFlag  string
 
 	captureDisplay int    // server: --stream — which display index to capture
 	captureRegion  string // server: --stream — absolute region "X,Y,WxH", overrides --display
@@ -46,9 +64,13 @@ var (
 
 // ── root command ──────────────────────────────────────────────────────────────
 
+// buildVersion is the release version; set with -ldflags "-X github.com/prem0x01/ncCmdExe/cmd.buildVersion=v1.2.3".
+var buildVersion = "dev"
+
 var rootCmd = &cobra.Command{
-	Use:   "ncCmdExe [host]",
-	Short: "Netcat-style toolkit written in Go",
+	Use:     "ncCmdExe [host]",
+	Version: buildVersion,
+	Short:   "Netcat-style toolkit written in Go",
 	Long: `
                       /$$$$$$                      /$$ /$$$$$$$$
                      /$$__  $$                    | $$| $$_____/
@@ -92,6 +114,11 @@ var rootCmd = &cobra.Command{
 `,
 
 	RunE: func(cmd *cobra.Command, args []string) error {
+		// Flags parsed fine: from here on errors are runtime errors, not
+		// usage mistakes, so don't dump the help text on them.
+		cmd.SilenceUsage = true
+		portSetExplicitly = cmd.Flags().Changed("port")
+		portsSetExplicitly = cmd.Flags().Changed("ports")
 		noAction := computeNoAction()
 
 		if noAction && len(args) == 0 {
@@ -112,8 +139,9 @@ var rootCmd = &cobra.Command{
 // forgetting one (as happened with --tty) causes that mode's flag to be
 // silently ignored in favor of the TUI.
 func computeNoAction() bool {
-	return !listen && !scan && execute == "" && !streaming && !execMode && !ttyMode &&
-		uploadFile == "" && !recvFile
+	return !listen && !scan && execute == "" && !shell && !streaming && !execMode && !ttyMode &&
+		uploadFile == "" && !recvFile &&
+		!useTLS && pskFlag == "" && pinFlag == "" && certFile == "" && retries == 0 && !zeroIO
 }
 
 // resolveTarget picks the connection target: the positional arg takes
@@ -220,6 +248,18 @@ func init() {
 	f.BoolVarP(&udp, "udp", "u", false, "Use UDP instead of TCP")
 	f.IntVarP(&timeout, "timeout", "t", 5, "Connection / scan timeout in seconds")
 	f.BoolVarP(&keepAlive, "keep-alive", "k", false, "Enable TCP keep-alive")
+	f.IntVar(&retries, "retry", 0, "Client: retry a failed connect this many times with exponential backoff")
+	f.IntVar(&maxConns, "max-conns", 0, "Server: maximum simultaneous connections (0 = unlimited)")
+	f.StringVar(&maxFileStr, "max-file-size", "1G", "Largest file accepted from a peer, e.g. 500M, 2G (0 = unlimited)")
+	f.BoolVar(&onceFlag, "once", false, "Server (TCP): exit after the first peer that passes --tls/--psk; rejected peers do not count")
+
+	// Transport security
+	f.StringVar(&bindAddr, "bind", "", "Listen address (default: all interfaces; 127.0.0.1 for -e/-s/--exec-mode/--tty)")
+	f.BoolVar(&useTLS, "tls", false, "Encrypt with TLS (server: self-signed cert unless --cert/--key; TCP only)")
+	f.StringVar(&certFile, "cert", "", "Server TLS certificate (PEM)")
+	f.StringVar(&keyFile, "key", "", "Server TLS private key (PEM)")
+	f.StringVar(&pskFlag, "psk", "", "Shared secret both sides must know (or set NCCMDEXE_PSK)")
+	f.StringVar(&pinFlag, "pin", "", "Client: expected server certificate SHA-256 fingerprint")
 
 	// Execution modes
 	f.StringVarP(&execute, "execute", "e", "", "Execute a fixed command on connect (classic nc -e)")
@@ -243,7 +283,10 @@ func init() {
 	f.BoolVarP(&scan, "scan", "S", false, "Enable port scanning")
 	f.StringVar(&scanPorts, "ports", "1-1000", "Ports to scan (e.g. 80,443 or 1-1000)")
 	f.StringVar(&scanRange, "range", "", "IP range to scan (e.g. 192.168.1.1-192.168.1.254)")
-	f.BoolVarP(&version, "version-scan", "v", false, "Service version detection during scan")
+	f.BoolVarP(&version, "version-scan", "V", false, "Service version detection during scan")
+	f.BoolVarP(&zeroIO, "zero-io", "z", false, "Check which ports are open and exit (like nc -z): exit 0 if any are open, 1 if none; uses --ports, or -p if given alone")
+	f.BoolVar(&jsonOut, "json", false, "Scan: print results as JSON on stdout")
+	f.IntVar(&workers, "workers", 100, "Scan: number of concurrent probes")
 	f.BoolVar(&verbose, "verbose", false, "Verbose scan output")
 }
 
@@ -268,84 +311,255 @@ func runTUI(prefillConnect string) {
 	}
 
 	act := final.(ui.Model).Action()
-	switch act.Kind {
-	case "remote-shell-server":
-		core.NewServer(act.Port, false, "", false, false, false, false).WithRemoteShell(true).Start()
-	case "remote-shell-client":
-		fmt.Printf("Attaching to remote shell on %s:%d …\n", act.Host, act.Port)
-		core.NewClient(act.Host, act.Port, false, 5, false, false, false).WithRemoteShell(true).Connect()
-	case "connect":
-		fmt.Printf("Connecting to %s:%d …\n", act.Host, act.Port)
-		core.NewClient(act.Host, act.Port, false, 5, false, false, false).Connect()
-	case "listen":
-		core.NewServer(act.Port, false, "", false, false, false, false).Start()
-	case "shell":
-		core.NewServer(act.Port, false, "", true, false, false, false).Start()
-	case "exec-server":
-		core.NewServer(act.Port, false, "", false, false, false, true).Start()
-	case "exec-client":
-		core.NewClient(act.Host, act.Port, false, 5, false, false, true).Connect()
-	case "stream-send":
-		core.NewServer(act.Port, false, "", false, false, true, false).Start()
-	case "stream-recv":
-		core.NewClient(act.Host, act.Port, false, 5, false, true, false).Connect()
+	srvMode := map[string]core.Mode{
+		"remote-shell-server": core.ModeTTY,
+		"listen":              core.ModeRelay,
+		"shell":               core.ModeShell,
+		"exec-server":         core.ModeExecREPL,
+		"stream-send":         core.ModeStream,
+	}
+	cliMode := map[string]core.Mode{
+		"remote-shell-client": core.ModeTTY,
+		"connect":             core.ModeRelay,
+		"exec-client":         core.ModeExecREPL,
+		"stream-recv":         core.ModeStream,
+	}
+	sec := core.Security{TLS: act.TLS, PSK: act.PSK}
+	if m, ok := srvMode[act.Kind]; ok {
+		// BindAll keeps "all interfaces" only when the user chose it (or the mode
+		// cannot run commands); otherwise command-running modes stay on loopback.
+		sec.BindAll = act.Network
+		core.NewServer(core.ServerConfig{Port: act.Port, Mode: m, Security: sec}).Start()
+		return
+	}
+	if m, ok := cliMode[act.Kind]; ok {
+		core.NewClient(core.ClientConfig{Host: act.Host, Port: act.Port, Timeout: 5, Mode: m, Security: sec}).Connect()
 	}
 }
 
 // ── CLI action handler ────────────────────────────────────────────────────────
 
+// securityFromFlags validates and collects the transport-security flags.
+func securityFromFlags() (core.Security, error) {
+	psk := pskFlag
+	if psk == "" {
+		psk = os.Getenv("NCCMDEXE_PSK")
+	}
+	sec := core.Security{Bind: bindAddr, TLS: useTLS || certFile != "", CertFile: certFile, KeyFile: keyFile, PSK: psk, Pin: pinFlag}
+	switch {
+	case (certFile == "") != (keyFile == ""):
+		return sec, fmt.Errorf("--cert and --key must be given together")
+	case pinFlag != "" && !sec.TLS:
+		return sec, fmt.Errorf("--pin requires --tls")
+	case udp && (sec.TLS || sec.PSK != ""):
+		return sec, fmt.Errorf("--tls/--psk are TCP only; drop --udp")
+	}
+	return sec, nil
+}
+
+// selectMode turns the mode flags into a single core.Mode and rejects
+// combinations that would otherwise silently pick one.
+func selectMode() (core.Mode, error) {
+	var set []string
+	mode := core.ModeRelay
+	pick := func(on bool, name string, m core.Mode) {
+		if on {
+			set = append(set, name)
+			mode = m
+		}
+	}
+	pick(execute != "", "--execute", core.ModeExecute)
+	pick(shell, "--shell", core.ModeShell)
+	pick(execMode, "--exec-mode", core.ModeExecREPL)
+	pick(ttyMode, "--tty", core.ModeTTY)
+	pick(streaming, "--stream", core.ModeStream)
+	if len(set) > 1 {
+		return core.ModeRelay, fmt.Errorf("conflicting mode flags: %s (choose one)", strings.Join(set, ", "))
+	}
+	return mode, nil
+}
+
 func handleActions(args []string) error {
 	target := resolveTarget(host, args)
+	sec, err := securityFromFlags()
+	if err != nil {
+		return err
+	}
+
+	mode, err := selectMode()
+	if err != nil {
+		return err
+	}
+	if udp && listen && (mode == core.ModeShell || mode == core.ModeExecREPL || mode == core.ModeTTY || mode == core.ModeStream) {
+		return fmt.Errorf("--udp only supports plain relay (print datagrams) and -e (run a command per datagram); %s needs TCP", mode)
+	}
+	if udp && !listen && mode != core.ModeRelay {
+		return fmt.Errorf("--udp client only supports plain relay; %s needs TCP", mode)
+	}
+	if err := validateTransferFlags(mode, listen); err != nil {
+		return err
+	}
+	limit, err := parseSize(maxFileStr)
+	if err != nil {
+		return fmt.Errorf("--max-file-size: %w", err)
+	}
+	core.SetMaxFileSize(limit)
+	if retries < 0 {
+		return fmt.Errorf("--retry must be >= 0")
+	}
+	if maxConns < 0 {
+		return fmt.Errorf("--max-conns must be >= 0")
+	}
+	if scan && (listen || mode != core.ModeRelay) {
+		return fmt.Errorf("--scan cannot be combined with --listen or a mode flag")
+	}
+
+	if zeroIO {
+		return runZeroIO(target, listen, scan, mode)
+	}
 
 	switch {
-	case listen && ttyMode:
-		core.NewServer(port, udp, "", false, keepAlive, false, false).WithRemoteShell(true).Start()
-
 	case listen:
-		srv := core.NewServer(port, udp, execute, shell, keepAlive, streaming, execMode)
-		if streaming {
+		cfg := core.ServerConfig{Port: port, UDP: udp, KeepAlive: keepAlive, Once: onceFlag, MaxConns: maxConns, Mode: mode, Command: execute, Security: sec}
+		if mode == core.ModeStream {
 			opts, err := prepareStreamOptions(captureDisplay, captureRegion, captureScale, utils.ActiveDisplayCount())
 			if err != nil {
 				return err
 			}
-			srv.WithCapture(opts)
+			cfg.Capture = opts
 		}
-		srv.Start()
+		core.NewServer(cfg).Start()
 
 	case scan:
+		if workers < 1 {
+			return fmt.Errorf("--workers must be >= 1")
+		}
+		format := ""
+		if jsonOut {
+			format = "json"
+		}
 		sc := scanner.New(scanner.ScannerConfig{
-			Timeout: time.Duration(timeout) * time.Second,
-			Verbose: verbose,
-			Version: version,
+			Timeout:      time.Duration(timeout) * time.Second,
+			Verbose:      verbose,
+			Version:      version,
+			MaxWorkers:   workers,
+			OutputFormat: format,
 		})
-		if scanRange != "" {
-			if _, err := sc.ScanRange(scanRange, scanPorts); err != nil {
+		var out any
+		switch {
+		case scanRange != "":
+			res, err := sc.ScanRange(scanRange, scanPorts)
+			if err != nil {
 				return fmt.Errorf("scan range: %w", err)
 			}
-		} else if target != "" {
-			if _, err := sc.ScanHost(target, scanPorts); err != nil {
+			out = res
+		case target != "":
+			res, err := sc.ScanHost(target, scanPorts)
+			if err != nil {
 				return fmt.Errorf("scan host: %w", err)
 			}
-		} else {
+			out = res
+		default:
 			return fmt.Errorf("scan requires a target host or --range")
 		}
-
-	case target != "" && ttyMode:
-		core.NewClient(target, port, udp, timeout, keepAlive, false, false).WithRemoteShell(true).Connect()
+		if jsonOut {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(out)
+		}
 
 	case target != "":
-		c := core.NewClient(target, port, udp, timeout, keepAlive, streaming, execMode)
-		if uploadFile != "" {
-			c.WithFileSend(uploadFile)
-		}
-		if recvFile {
-			c.WithFileRecv(true)
-		}
-		c.Connect()
+		core.NewClient(core.ClientConfig{
+			Host: target, Port: port, UDP: udp, Timeout: timeout, KeepAlive: keepAlive, Retries: retries,
+			Mode: mode, SendFile: uploadFile, RecvFile: recvFile, Security: sec,
+		}).Connect()
 
 	default:
 		return fmt.Errorf("nothing to do — run 'ncCmdExe --help'")
 	}
 
+	return nil
+}
+
+// parseSize parses a byte count with an optional K/M/G/T suffix (powers of
+// 1024), e.g. "500M". "0" means no limit.
+func parseSize(s string) (uint64, error) {
+	s = strings.TrimSpace(strings.ToUpper(s))
+	s = strings.TrimSuffix(s, "B")
+	mult := uint64(1)
+	if n := len(s); n > 0 {
+		switch s[n-1] {
+		case 'K':
+			mult = 1 << 10
+		case 'M':
+			mult = 1 << 20
+		case 'G':
+			mult = 1 << 30
+		case 'T':
+			mult = 1 << 40
+		}
+		if mult != 1 {
+			s = s[:n-1]
+		}
+	}
+	v, err := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid size %q", s)
+	}
+	if v != 0 && v > ^uint64(0)/mult {
+		return 0, fmt.Errorf("size too large")
+	}
+	return v * mult, nil
+}
+
+// runZeroIO implements -z: probe ports, print the open ones, and exit non-zero
+// when none are open so it can be used in scripts.
+func runZeroIO(target string, listening, scanning bool, mode core.Mode) error {
+	if listening || scanning || mode != core.ModeRelay {
+		return fmt.Errorf("--zero-io cannot be combined with --listen, --scan or a mode flag")
+	}
+	if target == "" {
+		return fmt.Errorf("--zero-io needs a target host")
+	}
+	if workers < 1 {
+		return fmt.Errorf("--workers must be >= 1")
+	}
+	ports := scanPorts
+	if !portsSetExplicitly && portSetExplicitly {
+		ports = strconv.Itoa(port)
+	}
+	sc := scanner.New(scanner.ScannerConfig{
+		Timeout:        time.Duration(timeout) * time.Second,
+		MaxWorkers:     workers,
+		SKipHostDomain: true,
+	})
+	open, err := sc.OpenPorts(target, ports)
+	if err != nil {
+		return err
+	}
+	for _, p := range open {
+		fmt.Printf("%s %d open\n", target, p)
+	}
+	if len(open) == 0 {
+		os.Exit(1)
+	}
+	return nil
+}
+
+// validateTransferFlags rejects --upload / --recv combinations that cannot work.
+// File transfer only exists inside the exec REPL protocol, and only the client
+// can start an upload.
+func validateTransferFlags(mode core.Mode, listening bool) error {
+	if recvFile {
+		return fmt.Errorf("--recv is not supported: connect with --exec-mode and use  !download <file>  at the prompt")
+	}
+	if uploadFile != "" {
+		switch {
+		case listening:
+			return fmt.Errorf("--upload is a client option; remove --listen (the server accepts uploads in --exec-mode)")
+		case mode != core.ModeExecREPL:
+			return fmt.Errorf("--upload requires --exec-mode")
+		}
+	}
 	return nil
 }

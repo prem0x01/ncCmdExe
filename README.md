@@ -29,7 +29,7 @@ A modern, powerful tool for network interaction and debugging, written in Go —
 
 ## 📦 Installation
 
-> **Pre-requisite**: Make sure [Go](https://golang.org/dl/) is installed on your system (Go 1.18+ recommended)
+> **Pre-requisite**: Make sure [Go](https://golang.org/dl/) is installed on your system (Go 1.25+ required, see `go.mod`)
 
 ### 🔹 Option 1: Run directly (for development)
 
@@ -40,6 +40,10 @@ go run main.go [flags/arguments]
 ```
 
 ### 🔹 Option 2: Build a binary
+
+`make build` builds with the version stamped in; `make dist` cross-compiles
+Linux, macOS and Windows binaries into `./dist`; `make check` runs what CI runs.
+Or by hand:
 
 ```bash
 go build -o ncCmdExe .
@@ -111,7 +115,24 @@ Same PTY experience as `--tty`, but launched from the listener side (`-l -s`) in
 ### Port scanning
 
 ```bash
-./ncCmdExe -S 192.168.1.1 --ports 1-1024 -v
+./ncCmdExe -S 192.168.1.1 --ports 1-1024 --verbose
+./ncCmdExe -S 192.168.1.1 --ports 1-1024 --json --workers 200   # JSON on stdout
+./ncCmdExe -S 192.168.1.1 --ports 22,80,443 -V                  # service version detection
+```
+
+```bash
+./ncCmdExe -z 192.168.1.1 -p 22          # like nc -z: prints "host 22 open", exit 0 if open, 1 if not
+./ncCmdExe -z 192.168.1.1 --ports 20-100  # list the open ports in a range
+```
+
+Ports are reported `open`, `closed` (actively refused) or `filtered` (timed out),
+each with the measured round-trip time. TCP only. `--version` prints the build
+version; service version detection moved from `-v` to `-V` / `--version-scan`.
+
+### Reconnecting client
+
+```bash
+./ncCmdExe HOST -p 4444 --retry 5     # retry a failed connect: 1s, 2s, 4s, ... (max 30s)
 ```
 
 ### Screen streaming
@@ -132,6 +153,40 @@ Same PTY experience as `--tty`, but launched from the listener side (`-l -s`) in
 Walks you through connect/listen/scan/shell options interactively.
 
 ---
+
+## 🔒 Security
+
+`ncCmdExe` can hand a remote peer a shell. Treat the options below as required,
+not optional, whenever the listener is reachable by anyone you do not trust.
+
+| Flag | Effect |
+|------|--------|
+| `--bind ADDR` | Listen address. `-e`, `-s`, `--exec-mode` and `--tty` default to `127.0.0.1`; pass `--bind 0.0.0.0` to accept remote connections. Other modes default to all interfaces. (The TUI keeps listening on all interfaces.) |
+| `--tls` | TLS 1.2+. The server uses an ephemeral self-signed certificate unless `--cert`/`--key` are given, and prints its SHA-256 fingerprint. |
+| `--pin FP` | Client: only accept a server certificate with this fingerprint. Without it a TLS client is encrypted but open to a man-in-the-middle. |
+| `--psk SECRET` | Both sides must know the secret (or set `NCCMDEXE_PSK`, which keeps it out of the process list). Checked with an HMAC-SHA256 challenge before any mode starts. |
+| `--max-file-size N` | Largest file accepted from a peer (default `1G`, `0` = unlimited). Files that exceed it, or do not fit on the destination disk, are rejected. |
+| `--max-conns N` | Cap on simultaneous connections. |
+| `--once` | Exit after the first peer that passes the TLS/PSK handshake (TCP only). |
+
+```bash
+# encrypted, authenticated bind shell
+./ncCmdExe -l -s --bind 0.0.0.0 --tls --psk "$SECRET" --once      # prints the fingerprint
+./ncCmdExe HOST --tls --pin <fingerprint> --psk "$SECRET"
+```
+
+Things to know:
+
+- File names sent by a peer are reduced to their last path element, and a transfer
+  never writes more bytes than its header declared.
+- A connected client can still download any file the server user can read
+  (`!download <path>`) in `--exec-mode`. Only connect to servers you trust, and only
+  let trusted clients connect to yours.
+- `--udp` supports plain relay (datagrams are printed) and `-e` (one command run per
+  datagram). Shell, exec-mode, tty and stream need TCP, and `--tls`/`--psk` are TCP only.
+  There is no authentication on UDP.
+- Wire format: frames are `type(1) | length(4, big-endian) | payload`. Control
+  frames are limited to 1 MiB, screen frames to 16 MiB. See `internal/protocol/packet.go`.
 
 ## 🐳 Testing with Docker
 
