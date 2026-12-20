@@ -354,3 +354,88 @@ func TestAdmitFileAllowsUnlimited(t *testing.T) {
 		t.Errorf("admitFile with no limit: unexpected error: %v", err)
 	}
 }
+
+// ── receiveUpload error paths ─────────────────────────────────────────────────
+
+// TestReceiveUploadRejectsOversizedFile verifies that receiveUpload drains all
+// frames and sends MsgFileError when incomingPath rejects the file (size > cap).
+func TestReceiveUploadRejectsOversizedFile(t *testing.T) {
+	SetMaxFileSize(10)
+	t.Cleanup(func() { SetMaxFileSize(DefaultMaxFileSize) })
+
+	conn, remote := net.Pipe()
+	defer conn.Close()
+
+	ch1 := make(chan pkt, 4)
+	src := &chanPacketSource{ch: ch1}
+	// Put a FileDone so the drain loop exits.
+	ch1 <- pkt{typ: protocol.MsgFileDone}
+
+	errCh := make(chan []byte, 1)
+	go func() {
+		// Server side reads the error packet.
+		msgType, payload, _ := protocol.ReadPacket(remote)
+		if msgType == protocol.MsgFileError {
+			errCh <- payload
+		} else {
+			errCh <- nil
+		}
+		remote.Close()
+	}()
+
+	receiveUpload(conn, "big.bin", 1<<20 /* 1 MiB > 10-byte cap */, src)
+
+	select {
+	case msg := <-errCh:
+		if msg == nil {
+			t.Error("expected MsgFileError, got different type")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for MsgFileError")
+	}
+}
+
+// TestReceiveUploadHappyPath verifies that receiveUpload writes the file and
+// sends MsgFileAck on success.
+func TestReceiveUploadHappyPath(t *testing.T) {
+	payload := []byte("test upload content\n")
+
+	conn, remote := net.Pipe()
+	defer conn.Close()
+
+	ch2 := make(chan pkt, 4)
+	src := &chanPacketSource{ch: ch2}
+	ch2 <- pkt{typ: protocol.MsgFileData, payload: payload}
+	ch2 <- pkt{typ: protocol.MsgFileDone}
+
+	ackCh := make(chan bool, 1)
+	go func() {
+		msgType, _, _ := protocol.ReadPacket(remote)
+		ackCh <- (msgType == protocol.MsgFileAck)
+		remote.Close()
+	}()
+
+	origDir, _ := os.Getwd()
+	destDir := t.TempDir()
+	os.Chdir(destDir)                       //nolint:errcheck
+	t.Cleanup(func() { os.Chdir(origDir) }) //nolint:errcheck
+
+	receiveUpload(conn, "ok.txt", uint64(len(payload)), src)
+
+	select {
+	case ok := <-ackCh:
+		if !ok {
+			t.Error("expected MsgFileAck, got different type")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for MsgFileAck")
+	}
+
+	got, err := os.ReadFile(filepath.Join(destDir, "ok.txt"))
+	if err != nil {
+		t.Fatalf("read saved file: %v", err)
+	}
+	if string(got) != string(payload) {
+		t.Errorf("content = %q, want %q", got, payload)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -215,5 +216,53 @@ func TestClientTLSConfigWarnOnUnpinned(t *testing.T) {
 	}
 	if !warned {
 		t.Error("onUnpinned callback was not called")
+	}
+}
+
+// ── runCommand ────────────────────────────────────────────────────────────────
+
+func TestRunCommandSuccess(t *testing.T) {
+	out := runCommand("echo hello-world")
+	if !strings.Contains(string(out), "hello-world") {
+		t.Errorf("runCommand echo: got %q", out)
+	}
+}
+
+func TestRunCommandBadArgs(t *testing.T) {
+	// Unclosed quote is a parse error from splitArgs.
+	out := runCommand(`echo "unclosed`)
+	if !strings.Contains(string(out), "[error]") {
+		t.Errorf("runCommand bad args: got %q", out)
+	}
+}
+
+func TestRunCommandExitError(t *testing.T) {
+	// A command that exits non-zero; CombinedOutput appends the error.
+	out := runCommand("false")
+	if !strings.Contains(string(out), "[error]") {
+		t.Errorf("runCommand false: expected error annotation, got %q", out)
+	}
+}
+
+// ── activeMode ────────────────────────────────────────────────────────────────
+
+func TestActiveModeLabels(t *testing.T) {
+	cases := []struct {
+		cfg  ServerConfig
+		want string
+	}{
+		{ServerConfig{Mode: ModeRelay}, "relay"},
+		{ServerConfig{Mode: ModeExecute, Command: "id"}, "exec: id"},
+		{ServerConfig{Mode: ModeExecREPL}, "exec-repl"},
+		{ServerConfig{Mode: ModeTTY}, "remote-shell (PTY)"},
+		{ServerConfig{Mode: ModeShell}, "bind-shell (PTY)"},
+		{ServerConfig{Mode: ModeStream}, "screen-stream"},
+	}
+	for _, tc := range cases {
+		srv := NewServer(tc.cfg)
+		got := srv.activeMode()
+		if got != tc.want {
+			t.Errorf("activeMode(%v) = %q, want %q", tc.cfg.Mode, got, tc.want)
+		}
 	}
 }

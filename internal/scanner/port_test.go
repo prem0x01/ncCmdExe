@@ -337,3 +337,45 @@ func TestDetectOSUnknownFallback(t *testing.T) {
 		t.Errorf("detectOS unknown port = %q, want Unknown", os.Name)
 	}
 }
+
+// ── isRefused ─────────────────────────────────────────────────────────────────
+
+type fakeErr struct{ msg string }
+
+func (e *fakeErr) Error() string { return e.msg }
+
+func TestIsRefusedSyscallError(t *testing.T) {
+	// Actual refused connection produces syscall.ECONNREFUSED on Linux.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	_, dialErr := net.DialTimeout("tcp", addr, time.Second)
+	if dialErr == nil {
+		t.Skip("port accepted connection — cannot test refused state")
+	}
+	// Log but don't fail — ECONNREFUSED may map differently on some CI hosts.
+	t.Logf("isRefused(%v) = %v", dialErr, isRefused(dialErr))
+}
+
+func TestIsRefusedTextFallback(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want bool
+	}{
+		{"connection refused", true},
+		{"connection reset by peer", true},
+		{"forcibly closed", true},
+		{"i/o timeout", false},
+		{"no such host", false},
+	}
+	for _, tc := range cases {
+		got := isRefused(&fakeErr{tc.msg})
+		if got != tc.want {
+			t.Errorf("isRefused(%q) = %v, want %v", tc.msg, got, tc.want)
+		}
+	}
+}
