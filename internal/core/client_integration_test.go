@@ -4,6 +4,7 @@
 package core
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
@@ -198,6 +199,144 @@ func TestShortPathReplacesHomePrefix(t *testing.T) {
 		got := shortPath(tc.in)
 		if got != tc.want {
 			t.Errorf("shortPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// ── collectWithInterrupt ──────────────────────────────────────────────────────
+
+// TestCollectOutputReceivesData verifies collectOutput captures MsgData frames
+// and returns the exit code from MsgCmdExit.
+func TestCollectOutputReceivesData(t *testing.T) {
+	t.Parallel()
+	cConn, sConn := net.Pipe()
+	t.Cleanup(func() { cConn.Close(); sConn.Close() })
+
+	go func() {
+		protocol.SendPacket(sConn, protocol.MsgData, []byte("hello\n"))              //nolint:errcheck
+		protocol.SendPacket(sConn, protocol.MsgData, []byte("world\n"))              //nolint:errcheck
+		protocol.SendPacket(sConn, protocol.MsgCmdExit, protocol.EncodeExitCode(42)) //nolint:errcheck
+	}()
+
+	cli := &Client{}
+	code := cli.collectOutput(cConn)
+	if code != 42 {
+		t.Errorf("collectOutput exit code = %d, want 42", code)
+	}
+}
+
+// TestCollectOutputConnClosedReturnsError verifies that a closed connection
+// causes collectOutput to return -1.
+func TestCollectOutputConnClosedReturnsError(t *testing.T) {
+	t.Parallel()
+	cConn, sConn := net.Pipe()
+	t.Cleanup(func() { cConn.Close(); sConn.Close() })
+
+	sConn.Close()
+	cli := &Client{}
+	code := cli.collectOutput(cConn)
+	if code != -1 {
+		t.Errorf("collectOutput on closed conn = %d, want -1", code)
+	}
+}
+
+// TestCollectOutputCwdUpdated verifies that MsgCwd packets update the cwd out-param.
+func TestCollectOutputCwdUpdated(t *testing.T) {
+	t.Parallel()
+	cConn, sConn := net.Pipe()
+	t.Cleanup(func() { cConn.Close(); sConn.Close() })
+
+	go func() {
+		protocol.SendPacket(sConn, protocol.MsgCwd, []byte("/tmp/newdir"))          //nolint:errcheck
+		protocol.SendPacket(sConn, protocol.MsgCmdExit, protocol.EncodeExitCode(0)) //nolint:errcheck
+	}()
+
+	cli := &Client{}
+	cwd := ""
+	cli.collectWithInterrupt(context.Background(), cConn, &cwd)
+	if cwd != "/tmp/newdir" {
+		t.Errorf("cwd = %q, want /tmp/newdir", cwd)
+	}
+}
+
+// ── NewClient / TestConnection ────────────────────────────────────────────────
+
+// TestNewClientFieldMapping verifies that NewClient maps config fields correctly.
+func TestNewClientFieldMapping(t *testing.T) {
+	cfg := ClientConfig{
+		Host:    "127.0.0.1",
+		Port:    1234,
+		Timeout: 5,
+		Retries: 3,
+		Mode:    ModeExecREPL,
+	}
+	cli := NewClient(cfg)
+	if cli.host != "127.0.0.1" || cli.port != 1234 || cli.timeout != 5 || cli.retries != 3 {
+		t.Errorf("NewClient: unexpected field values: %+v", cli)
+	}
+	if !cli.execMode {
+		t.Error("NewClient: execMode should be true for ModeExecREPL")
+	}
+}
+
+// TestConnectionAccepted verifies TestConnection returns nil when the port is open.
+func TestConnectionAccepted(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, _ := ln.Accept()
+		if c != nil {
+			c.Close()
+		}
+	}()
+
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	var p int
+	for _, c := range portStr {
+		p = p*10 + int(c-'0')
+	}
+	cli := NewClient(ClientConfig{Host: "127.0.0.1", Port: p, Timeout: 2})
+	if err := cli.TestConnection(); err != nil {
+		t.Errorf("TestConnection: %v", err)
+	}
+}
+
+// TestConnectionRefused verifies TestConnection returns an error when the port is closed.
+func TestConnectionRefused(t *testing.T) {
+	t.Parallel()
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	ln.Close()
+
+	var p int
+	for _, c := range portStr {
+		p = p*10 + int(c-'0')
+	}
+	cli := NewClient(ClientConfig{Host: "127.0.0.1", Port: p, Timeout: 1})
+	if err := cli.TestConnection(); err == nil {
+		t.Error("TestConnection on closed port: expected error, got nil")
+	}
+}
+
+// ── Mode.String ───────────────────────────────────────────────────────────────
+
+func TestModeString(t *testing.T) {
+	cases := map[Mode]string{
+		ModeRelay:    "relay",
+		ModeExecute:  "execute",
+		ModeShell:    "shell",
+		ModeExecREPL: "exec-mode",
+		ModeTTY:      "tty",
+		ModeStream:   "stream",
+	}
+	for mode, want := range cases {
+		got := mode.String()
+		if got != want {
+			t.Errorf("Mode(%d).String() = %q, want %q", mode, got, want)
 		}
 	}
 }

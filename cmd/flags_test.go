@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"image"
+	"os"
 	"strings"
 	"testing"
 
@@ -304,5 +305,74 @@ func TestValidateTransferFlags(t *testing.T) {
 				t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// ── securityFromFlags ─────────────────────────────────────────────────────────
+
+func TestSecurityFromFlagsOK(t *testing.T) {
+	// Directly set the package-level flag vars that securityFromFlags reads.
+	origTLS, origCert, origKey, origPSK, origPin, origBind := useTLS, certFile, keyFile, pskFlag, pinFlag, bindAddr
+	t.Cleanup(func() {
+		useTLS, certFile, keyFile, pskFlag, pinFlag, bindAddr = origTLS, origCert, origKey, origPSK, origPin, origBind
+	})
+
+	useTLS = true
+	certFile = ""
+	keyFile = ""
+	pskFlag = "s3cret"
+	pinFlag = ""
+	bindAddr = "127.0.0.1"
+
+	sec, err := securityFromFlags()
+	if err != nil {
+		t.Fatalf("securityFromFlags: %v", err)
+	}
+	if !sec.TLS || sec.PSK != "s3cret" || sec.Bind != "127.0.0.1" {
+		t.Errorf("unexpected Security: %+v", sec)
+	}
+}
+
+func TestSecurityFromFlagsCertWithoutKeyRejected(t *testing.T) {
+	origCert, origKey := certFile, keyFile
+	t.Cleanup(func() { certFile, keyFile = origCert, origKey })
+
+	certFile = "/tmp/fake.pem"
+	keyFile = ""
+
+	_, err := securityFromFlags()
+	if err == nil {
+		t.Error("expected error when --cert given without --key")
+	}
+}
+
+func TestSecurityFromFlagsPinWithoutTLSRejected(t *testing.T) {
+	origTLS, origPin, origCert, origKey := useTLS, pinFlag, certFile, keyFile
+	t.Cleanup(func() { useTLS, pinFlag, certFile, keyFile = origTLS, origPin, origCert, origKey })
+
+	useTLS = false
+	certFile = ""
+	keyFile = ""
+	pinFlag = "aabbcc"
+
+	_, err := securityFromFlags()
+	if err == nil {
+		t.Error("expected error when --pin given without --tls")
+	}
+}
+
+func TestSecurityFromFlagsPSKFromEnv(t *testing.T) {
+	origPSK := pskFlag
+	t.Cleanup(func() { pskFlag = origPSK; os.Unsetenv("NCCMDEXE_PSK") })
+
+	pskFlag = ""
+	os.Setenv("NCCMDEXE_PSK", "env-psk-value")
+
+	sec, err := securityFromFlags()
+	if err != nil {
+		t.Fatalf("securityFromFlags: %v", err)
+	}
+	if sec.PSK != "env-psk-value" {
+		t.Errorf("PSK = %q, want env-psk-value", sec.PSK)
 	}
 }
