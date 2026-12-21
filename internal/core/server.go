@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -49,6 +50,7 @@ type Server struct {
 	captureOpts stream.CaptureOptions
 	sec         Security
 	tlsCfg      *tls.Config
+	guard       *authGuard // lockout after repeated PSK failures
 }
 
 // NewServer creates a Server from cfg.
@@ -66,6 +68,7 @@ func NewServer(cfg ServerConfig) *Server {
 		remoteShell: cfg.Mode == ModeTTY,
 		captureOpts: cfg.Capture,
 		sec:         cfg.Security,
+		guard:       newAuthGuard(5, 5*time.Minute, 5*time.Minute),
 	}
 }
 
@@ -240,10 +243,21 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) bool {
 	setNoDelay(conn)
 
 	if s.tlsCfg != nil || s.sec.PSK != "" {
+		host := hostOf(conn.RemoteAddr())
+		if s.sec.PSK != "" && s.guard != nil && s.guard.blocked(host) {
+			fmt.Println(srvWarn.Render(fmt.Sprintf("✗ %s refused: locked out after repeated failed passwords", host)))
+			return false
+		}
 		secured, err := s.sec.serverHandshake(conn, s.tlsCfg)
 		if err != nil {
 			fmt.Println(srvWarn.Render(fmt.Sprintf("✗ %s rejected: %v", conn.RemoteAddr(), err)))
+			if s.guard != nil && errors.Is(err, errAuthFailed) && s.guard.fail(host) {
+				fmt.Println(srvWarn.Render(fmt.Sprintf("✗ %s locked out for 5 minutes", host)))
+			}
 			return false
+		}
+		if s.guard != nil {
+			s.guard.succeed(host)
 		}
 		conn = secured
 	}

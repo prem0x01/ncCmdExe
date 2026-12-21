@@ -85,6 +85,10 @@ Run commands remotely with output streamed back, `cd` support, and file transfer
 ~ $ exit
 ```
 
+The REPL prompt supports cursor keys, Up/Down command history and Tab
+completion of `!` commands and local paths after `!upload`. Piped input
+(`echo ls | ncCmdExe ...`) still works as plain lines.
+
 ### Full remote shell with PTY (`--tty`)
 
 A real interactive shell over the wire — arrow keys, tab-completion, `sudo` password prompts, and your shell's own prompt/theme all work correctly.
@@ -172,6 +176,8 @@ Walks you through connect/listen/scan/shell options interactively.
 
 `ncCmdExe` can hand a remote peer a shell. Treat the options below as required,
 not optional, whenever the listener is reachable by anyone you do not trust.
+
+With `--psk`, an address that fails the password 5 times within 5 minutes is refused for the next 5 minutes. A wrong guess also costs one second.
 
 | Flag | Effect |
 |------|--------|

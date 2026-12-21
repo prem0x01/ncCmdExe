@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -210,17 +209,17 @@ func (c *Client) execREPL(ctx context.Context, conn net.Conn) {
     !download <name> — download a file from the server
     !help            — show this message
     !exit            — end the session
+  Up/Down            — command history     Tab — complete !commands and local paths
   Ctrl+C             — interrupt the running command (does not close session)
   Any other input is sent to the server as a shell command.
 `))
 	}
 
-	stdin := bufio.NewReader(os.Stdin)
+	input := newLineReader()
 	for {
 		prompt := shortPath(cwd) + " $ "
-		fmt.Print(cliPrompt.Render(prompt))
 
-		line, err := stdin.ReadString('\n')
+		line, err := input.ReadLine(cliPrompt.Render(prompt))
 		if err != nil {
 			fmt.Println()
 			return
