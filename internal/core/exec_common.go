@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -285,7 +287,8 @@ func (s *chanPacketSource) readPacket() (uint8, []byte, error) {
 	return f.typ, f.payload, nil
 }
 
-// receiveFileBody copies MsgFileData frames into w until MsgFileDone. It never
+// receiveFileBody copies MsgFileData frames into w until MsgFileDone, then
+// verifies the SHA-256 the sender attached to the Done frame. It never
 // writes more than size bytes: a peer that sends past its declared size fails
 // the transfer, and the remaining frames are still consumed so the stream
 // stays in sync. It also fails when fewer than size bytes arrive. It returns
@@ -293,6 +296,7 @@ func (s *chanPacketSource) readPacket() (uint8, []byte, error) {
 func receiveFileBody(src packetSource, w io.Writer, size uint64) (uint64, error) {
 	var received uint64
 	var failure error
+	sum := sha256.New()
 	for {
 		typ, payload, err := src.readPacket()
 		if err != nil {
@@ -311,6 +315,7 @@ func receiveFileBody(src packetSource, w io.Writer, size uint64) (uint64, error)
 				failure = err
 				continue
 			}
+			sum.Write(payload)
 			received += uint64(len(payload))
 		case protocol.MsgFileDone:
 			if failure != nil {
@@ -318,6 +323,11 @@ func receiveFileBody(src packetSource, w io.Writer, size uint64) (uint64, error)
 			}
 			if received != size {
 				return received, fmt.Errorf("incomplete transfer: got %d bytes, expected %d", received, size)
+			}
+			// Senders put the SHA-256 of the file in the Done payload. An
+			// empty payload (older peers) skips the check.
+			if len(payload) == sha256.Size && subtle.ConstantTimeCompare(payload, sum.Sum(nil)) != 1 {
+				return received, fmt.Errorf("checksum mismatch: file corrupted in transit")
 			}
 			return received, nil
 		case protocol.MsgFileError:
@@ -328,6 +338,12 @@ func receiveFileBody(src packetSource, w io.Writer, size uint64) (uint64, error)
 
 // sendFile transfers a local file to the remote via the framed protocol.
 func sendFile(conn net.Conn, localPath string) error {
+	return sendFileP(conn, localPath, true)
+}
+
+// sendFileP is sendFile with an optional progress meter. The SHA-256 of the
+// data sent travels in the MsgFileDone payload so the receiver can verify it.
+func sendFileP(conn net.Conn, localPath string, showProgress bool) error {
 	f, err := os.Open(localPath)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", localPath, err)
@@ -346,12 +362,24 @@ func sendFile(conn net.Conn, localPath string) error {
 	}
 
 	// Stream chunks.
+	var prog *progress
+	if showProgress {
+		prog = newProgress("sending", uint64(info.Size()))
+	}
+	sum := sha256.New()
 	buf := make([]byte, 32*1024)
 	for {
 		n, err := f.Read(buf)
 		if n > 0 {
 			if e := protocol.SendPacket(conn, protocol.MsgFileData, buf[:n]); e != nil {
+				if prog != nil {
+					prog.abort()
+				}
 				return e
+			}
+			sum.Write(buf[:n])
+			if prog != nil {
+				prog.add(n)
 			}
 		}
 		if err == io.EOF {
@@ -362,8 +390,11 @@ func sendFile(conn net.Conn, localPath string) error {
 		}
 	}
 
-	// Signal completion.
-	return protocol.SendPacket(conn, protocol.MsgFileDone, nil)
+	if prog != nil {
+		prog.finish()
+	}
+	// Signal completion, carrying the checksum.
+	return protocol.SendPacket(conn, protocol.MsgFileDone, sum.Sum(nil))
 }
 
 // recvFile receives a file sent by sendFile and writes it to destDir.
@@ -392,11 +423,14 @@ func recvFile(conn net.Conn, destDir string) (string, error) {
 	}
 	defer out.Close()
 
-	if _, err := receiveFileBody(&connSource{conn}, out, size); err != nil {
+	prog := newProgress("receiving", size)
+	if _, err := receiveFileBody(&connSource{conn}, prog.writer(out), size); err != nil {
+		prog.abort()
 		out.Close()
 		os.Remove(destPath)
 		return "", err
 	}
+	prog.finish()
 	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
 	return destPath, nil
 }

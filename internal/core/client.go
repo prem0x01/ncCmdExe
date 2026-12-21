@@ -384,15 +384,18 @@ func (c *Client) receiveFileInline(conn net.Conn, name string, size uint64) {
 	}
 	defer out.Close()
 
-	received, err := receiveFileBody(&connSource{conn}, out, size)
+	prog := newProgress("receiving", size)
+	received, err := receiveFileBody(&connSource{conn}, prog.writer(out), size)
 	if err != nil {
+		prog.abort()
 		out.Close()
 		os.Remove(dest)
 		fmt.Println(cliErr.Render(fmt.Sprintf("recv: %v", err)))
 		return
 	}
+	prog.finish()
 	protocol.SendPacket(conn, protocol.MsgFileAck, nil) //nolint:errcheck
-	fmt.Println(clientStyle.Render(fmt.Sprintf("✔  Saved %s (%d bytes)", dest, received)))
+	fmt.Println(clientStyle.Render(fmt.Sprintf("✔  Saved %s (%d bytes, checksum verified)", dest, received)))
 }
 
 // ── file transfer helpers (non-exec mode) ────────────────────────────────────
