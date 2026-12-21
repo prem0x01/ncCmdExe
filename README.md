@@ -170,10 +170,10 @@ Walks you through connect/listen/scan/shell options interactively.
 
 ## 🔒 Security
 
-
-With `--psk`, an address that fails the password 5 times within 5 minutes is refused for the next 5 minutes. A wrong guess also costs one second.
 `ncCmdExe` can hand a remote peer a shell. Treat the options below as required,
 not optional, whenever the listener is reachable by anyone you do not trust.
+
+With `--psk`, an address that fails the password 5 times within 5 minutes is refused for the next 5 minutes. A wrong guess also costs one second.
 
 | Flag | Effect |
 |------|--------|
