@@ -85,6 +85,10 @@ Run commands remotely with output streamed back, `cd` support, and file transfer
 ~ $ exit
 ```
 
+The REPL prompt supports cursor keys, Up/Down command history and Tab
+completion of `!` commands and local paths after `!upload`. Piped input
+(`echo ls | ncCmdExe ...`) still works as plain lines.
+
 ### Full remote shell with PTY (`--tty`)
 
 A real interactive shell over the wire — arrow keys, tab-completion, `sudo` password prompts, and your shell's own prompt/theme all work correctly.
