@@ -129,6 +129,20 @@ Ports are reported `open`, `closed` (actively refused) or `filtered` (timed out)
 each with the measured round-trip time. TCP only. `--version` prints the build
 version; service version detection moved from `-v` to `-V` / `--version-scan`.
 
+### Port forwarding (`-L`)
+
+```bash
+./ncCmdExe -L 8080:example.com:80            # localhost:8080 -> example.com:80
+./ncCmdExe -L 0.0.0.0:2222:10.0.0.5:22       # expose a forward on all interfaces
+```
+Binds loopback unless you give a bind address or `--bind`. `--max-conns` caps
+concurrent connections and `--verbose` logs each one. Forwarding is plain TCP.
+
+### File transfers
+`!upload` and `!download` in the exec REPL show a progress meter on a terminal
+and verify a SHA-256 of the file end to end. A corrupted transfer is rejected
+and the partial file removed.
+
 ### Reconnecting client
 
 ```bash
