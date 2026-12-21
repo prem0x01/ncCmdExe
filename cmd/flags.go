@@ -1,10 +1,12 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"image"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +35,7 @@ var (
 	version   bool // service version detection (--version-scan)
 	jsonOut   bool
 	zeroIO    bool
+	forwardSp string // -L [bind:]port:host:port
 
 	// Set in RunE: whether -p / --ports were given (not just defaulted).
 	portSetExplicitly, portsSetExplicitly bool
@@ -141,7 +144,7 @@ var rootCmd = &cobra.Command{
 func computeNoAction() bool {
 	return !listen && !scan && execute == "" && !shell && !streaming && !execMode && !ttyMode &&
 		uploadFile == "" && !recvFile &&
-		!useTLS && pskFlag == "" && pinFlag == "" && certFile == "" && retries == 0 && !zeroIO
+		!useTLS && pskFlag == "" && pinFlag == "" && certFile == "" && retries == 0 && !zeroIO && forwardSp == ""
 }
 
 // resolveTarget picks the connection target: the positional arg takes
@@ -285,6 +288,7 @@ func init() {
 	f.StringVar(&scanRange, "range", "", "IP range to scan (e.g. 192.168.1.1-192.168.1.254)")
 	f.BoolVarP(&version, "version-scan", "V", false, "Service version detection during scan")
 	f.BoolVarP(&zeroIO, "zero-io", "z", false, "Check which ports are open and exit (like nc -z): exit 0 if any are open, 1 if none; uses --ports, or -p if given alone")
+	f.StringVarP(&forwardSp, "forward", "L", "", "Forward local connections to a remote host: [bind:]port:host:port (binds loopback unless --bind or bind: is given)")
 	f.BoolVar(&jsonOut, "json", false, "Scan: print results as JSON on stdout")
 	f.IntVar(&workers, "workers", 100, "Scan: number of concurrent probes")
 	f.BoolVar(&verbose, "verbose", false, "Verbose scan output")
@@ -414,6 +418,16 @@ func handleActions(args []string) error {
 		return fmt.Errorf("--scan cannot be combined with --listen or a mode flag")
 	}
 
+	if forwardSp != "" {
+		if listen || scan || zeroIO || mode != core.ModeRelay || udp {
+			return fmt.Errorf("--forward cannot be combined with --listen, --scan, --zero-io, --udp or a mode flag")
+		}
+		if useTLS || pskFlag != "" || pinFlag != "" {
+			return fmt.Errorf("--forward relays plain TCP; --tls/--psk/--pin are not supported with it")
+		}
+		return runForward(forwardSp, sec.Bind)
+	}
+
 	if zeroIO {
 		return runZeroIO(target, listen, scan, mode)
 	}
@@ -510,6 +524,30 @@ func parseSize(s string) (uint64, error) {
 		return 0, fmt.Errorf("size too large")
 	}
 	return v * mult, nil
+}
+
+// runForward implements -L: listen locally and relay each connection to the
+// target until interrupted.
+func runForward(spec, bind string) error {
+	cfg, err := core.ParseForward(spec, bind)
+	if err != nil {
+		return err
+	}
+	cfg.MaxConns = maxConns
+	cfg.DialTimeout = time.Duration(timeout) * time.Second
+	cfg.Logf = func(format string, args ...any) {
+		if verbose {
+			fmt.Fprintf(os.Stderr, format+"\n", args...)
+		}
+	}
+	f, err := core.NewForwarder(cfg)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "Forwarding %s -> %s (Ctrl-C to stop)\n", f.Addr(), cfg.Target)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	return f.Serve(ctx)
 }
 
 // runZeroIO implements -z: probe ports, print the open ones, and exit non-zero

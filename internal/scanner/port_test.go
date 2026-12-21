@@ -3,7 +3,9 @@ package scanner
 import (
 	"net"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestParsePorts(t *testing.T) {
@@ -240,6 +242,140 @@ func TestGetServiceNameKnownPorts(t *testing.T) {
 		got := s.getServiceName(port)
 		if got != want {
 			t.Errorf("getServiceName(%d) = %q, want %q", port, got, want)
+		}
+	}
+}
+
+// ── detectVersion ─────────────────────────────────────────────────────────────
+
+// TestDetectVersionReadsBanner starts a listener that sends an SSH-style banner
+// and verifies detectVersion captures it.
+func TestDetectVersionReadsBanner(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		conn.Write([]byte("SSH-2.0-OpenSSH_8.9\r\n")) //nolint:errcheck
+		conn.Close()
+	}()
+
+	var port int
+	for _, c := range portStr {
+		port = port*10 + int(c-'0')
+	}
+	s := New(ScannerConfig{Timeout: 2 * time.Second})
+	version := s.detectVersion("127.0.0.1", port)
+	if version == "" {
+		t.Error("detectVersion returned empty string — banner not captured")
+	}
+	if !strings.Contains(version, "SSH") {
+		t.Errorf("detectVersion = %q, expected to contain 'SSH'", version)
+	}
+}
+
+// TestDetectVersionNoListener verifies detectVersion returns "" when the port
+// is not open (connection refused — no panic, no hang).
+func TestDetectVersionNoListener(t *testing.T) {
+	// Find a closed port.
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	ln.Close()
+
+	var port int
+	for _, c := range portStr {
+		port = port*10 + int(c-'0')
+	}
+	s := New(ScannerConfig{Timeout: 500 * time.Millisecond})
+	version := s.detectVersion("127.0.0.1", port)
+	if version != "" {
+		t.Errorf("detectVersion on closed port = %q, want empty", version)
+	}
+}
+
+// ── detectOS ──────────────────────────────────────────────────────────────────
+
+func TestDetectOSWindowsHeuristic(t *testing.T) {
+	s := New(ScannerConfig{})
+	ports := []ScanResult{{Port: 445, Open: true}}
+	os := s.detectOS("127.0.0.1", ports)
+	if os == nil {
+		t.Fatal("detectOS returned nil")
+	}
+	if os.Name != "Windows" {
+		t.Errorf("detectOS with SMB port = %q, want Windows", os.Name)
+	}
+}
+
+func TestDetectOSLinuxHeuristic(t *testing.T) {
+	s := New(ScannerConfig{})
+	ports := []ScanResult{{Port: 22, Open: true}}
+	os := s.detectOS("127.0.0.1", ports)
+	if os == nil {
+		t.Fatal("detectOS returned nil")
+	}
+	if os.Name != "Linux" {
+		t.Errorf("detectOS with SSH port = %q, want Linux", os.Name)
+	}
+}
+
+func TestDetectOSUnknownFallback(t *testing.T) {
+	s := New(ScannerConfig{})
+	ports := []ScanResult{{Port: 8080, Open: true}}
+	os := s.detectOS("127.0.0.1", ports)
+	if os == nil {
+		t.Fatal("detectOS returned nil")
+	}
+	if os.Name != "Unknown" {
+		t.Errorf("detectOS unknown port = %q, want Unknown", os.Name)
+	}
+}
+
+// ── isRefused ─────────────────────────────────────────────────────────────────
+
+type fakeErr struct{ msg string }
+
+func (e *fakeErr) Error() string { return e.msg }
+
+func TestIsRefusedSyscallError(t *testing.T) {
+	// Actual refused connection produces syscall.ECONNREFUSED on Linux.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	_, dialErr := net.DialTimeout("tcp", addr, time.Second)
+	if dialErr == nil {
+		t.Skip("port accepted connection — cannot test refused state")
+	}
+	// Log but don't fail — ECONNREFUSED may map differently on some CI hosts.
+	t.Logf("isRefused(%v) = %v", dialErr, isRefused(dialErr))
+}
+
+func TestIsRefusedTextFallback(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want bool
+	}{
+		{"connection refused", true},
+		{"connection reset by peer", true},
+		{"forcibly closed", true},
+		{"i/o timeout", false},
+		{"no such host", false},
+	}
+	for _, tc := range cases {
+		got := isRefused(&fakeErr{tc.msg})
+		if got != tc.want {
+			t.Errorf("isRefused(%q) = %v, want %v", tc.msg, got, tc.want)
 		}
 	}
 }

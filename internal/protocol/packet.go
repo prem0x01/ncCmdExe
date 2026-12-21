@@ -36,7 +36,7 @@ const (
 	// File transfer
 	MsgFileHeader uint8 = 0x20 // start of file    [uint32 name-len][name][uint64 size BE]
 	MsgFileData   uint8 = 0x21 // file chunk
-	MsgFileDone   uint8 = 0x22 // file complete (zero-length payload)
+	MsgFileDone   uint8 = 0x22 // file complete (payload: optional 32-byte SHA-256)
 	MsgFileAck    uint8 = 0x23 // receiver acknowledges file done
 	MsgFileError  uint8 = 0x24 // transfer error   [error string]
 )
