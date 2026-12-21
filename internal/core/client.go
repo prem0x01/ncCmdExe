@@ -486,6 +486,24 @@ func (b *broadcaster) notify() {
 	}
 }
 
+// localHostOnly serves requests whose Host is localhost or a loopback address.
+// A web page on another origin that rebinds its DNS name to 127.0.0.1 still
+// sends its own name in Host, so it is refused.
+func localHostOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := r.Host
+		if hh, _, err := net.SplitHostPort(h); err == nil {
+			h = hh
+		}
+		h = strings.Trim(h, "[]")
+		if h != "localhost" && h != "127.0.0.1" && h != "::1" {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 const (
 	mjpegBoundary = "mjpegframe"
 	viewerPort    = 7070
@@ -546,14 +564,20 @@ func (c *Client) receiveStream(ctx context.Context, conn net.Conn) {
 		fmt.Fprintf(w, `{"connected":true,"frame_bytes":%d}`, size)
 	})
 
+	// The viewer shows the remote screen, so it listens on loopback only and
+	// rejects other Host headers (DNS rebinding).
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", viewerPort))
+	if err != nil {
+		fmt.Println(cliErr.Render(fmt.Sprintf("viewer: cannot listen on 127.0.0.1:%d: %v", viewerPort, err)))
+		return
+	}
 	srv := &http.Server{
-		Addr:        fmt.Sprintf(":%d", viewerPort),
-		Handler:     mux,
+		Handler:     localHostOnly(mux),
 		ReadTimeout: 5 * time.Second,
 		IdleTimeout: 30 * time.Second,
 	}
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			fmt.Println(cliErr.Render(fmt.Sprintf("viewer: %v", err)))
 		}
 	}()
