@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -21,7 +22,10 @@ func TestExplainConnect(t *testing.T) {
 		"password was not accepted": errAuthFailed,
 		"Ask for a new code":        errors.New("tls: server certificate fingerprint ab does not match pin"),
 		"same encryption setting":   errors.New("tls: first record does not look like a TLS handshake"),
-		"locked you out":            errors.New("auth: EOF"),
+		"hung up":                   errors.New("auth: EOF"),
+		"blocks you for 5 minutes":  fmt.Errorf("tls: %w", io.EOF),
+		"wrong passwords":           errors.New("tls: read tcp 10.0.0.1:1->10.0.0.2:2: read: connection reset by peer"),
+		"No answer":                 errors.New("dial tcp 10.0.0.9:4444: connect: no route to host"),
 		"No computer was found":     fmt.Errorf("dial: %w", &net.DNSError{Err: "no such host"}),
 		"nothing is being shared":   refused,
 		"something odd":             errors.New("something odd"),
