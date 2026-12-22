@@ -15,25 +15,26 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
+// The terminal's own colours, readable on light and dark backgrounds alike.
 var (
 	scanStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FFD700")).
+			Foreground(lipgloss.Color("3")).
 			Bold(true)
 
 	openStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#00FF00"))
+			Foreground(lipgloss.Color("2"))
 
 	closedStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FF6B6B"))
+			Foreground(lipgloss.Color("1"))
 
 	infoStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#87CEEB"))
+			Foreground(lipgloss.Color("6"))
 
 	errorStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FF4444"))
+			Foreground(lipgloss.Color("1"))
 
 	warningStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FFA500"))
+			Foreground(lipgloss.Color("3"))
 )
 
 type ScanType int

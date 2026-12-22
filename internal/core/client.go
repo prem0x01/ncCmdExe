@@ -38,11 +38,11 @@ func shortPath(p string) string {
 // ── styles ────────────────────────────────────────────────────────────────────
 
 var (
-	clientStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#00BFFF")).Bold(true)
-	cliInfo     = lipgloss.NewStyle().Foreground(lipgloss.Color("#87CEEB"))
-	cliErr      = lipgloss.NewStyle().Foreground(lipgloss.Color("#FF5f56")).Bold(true)
-	cliPrompt   = lipgloss.NewStyle().Foreground(lipgloss.Color("#04B575")).Bold(true)
-	cliExit     = lipgloss.NewStyle().Foreground(lipgloss.Color("#FFA500"))
+	clientStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("6")).Bold(true)
+	cliInfo     = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
+	cliErr      = lipgloss.NewStyle().Foreground(lipgloss.Color("1")).Bold(true)
+	cliPrompt   = lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Bold(true)
+	cliExit     = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
 )
 
 // ── Client ────────────────────────────────────────────────────────────────────

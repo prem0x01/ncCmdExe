@@ -43,16 +43,8 @@ Run `./ncCmdExe` with no flags to get this interface. Details are
 
 ### 🔹 Prebuilt binaries
 
-Download the file for your system from the
-[Releases page](https://github.com/prem0x01/ncCmdExe/releases) (Linux and macOS
-on amd64/arm64, Windows amd64), check it against `SHA256SUMS`, and run it:
-
-```bash
-sha256sum -c --ignore-missing SHA256SUMS
-chmod +x ncCmdExe-linux-amd64 && ./ncCmdExe-linux-amd64 --version
-```
-
-Releases are built by CI when a `v*` tag is pushed (`git tag v0.1.0 && git push origin v0.1.0`).
+Coming soon. There are no ready-made downloads yet, so build it from source as
+shown below; it takes one command.
 
 > **Building from source** — make sure [Go](https://golang.org/dl/) is installed on your system (Go 1.25+ required, see `go.mod`)
 
