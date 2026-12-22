@@ -47,7 +47,9 @@ type ServerConfig struct {
 	Mode      Mode
 	Command   string // ModeExecute: the command to run
 	Capture   stream.CaptureOptions
-	Security  Security
+	// ShutdownNow: ModeRelay, tell the peer at once when stdin ends (-N).
+	ShutdownNow bool
+	Security    Security
 
 	// OnReady, if set, is called once the TCP listener is up, in place of the
 	// default start-up messages. fingerprint is "" without TLS.
@@ -65,5 +67,7 @@ type ClientConfig struct {
 	Mode      Mode
 	SendFile  string // local path to upload after connecting
 	RecvFile  bool   // receive a file from the server
-	Security  Security
+	// ShutdownNow: ModeRelay, tell the peer at once when stdin ends (-N).
+	ShutdownNow bool
+	Security    Security
 }

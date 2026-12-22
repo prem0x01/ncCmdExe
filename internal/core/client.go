@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -62,6 +61,7 @@ type Client struct {
 	remoteShell bool   // full PTY interactive shell (--tty)
 	sendFile    string // local path to upload (empty = off)
 	recvFile    bool   // receive a file from server
+	shutdownNow bool
 }
 
 // NewClient creates a Client from cfg.
@@ -78,6 +78,7 @@ func NewClient(cfg ClientConfig) *Client {
 		remoteShell: cfg.Mode == ModeTTY,
 		sendFile:    cfg.SendFile,
 		recvFile:    cfg.RecvFile,
+		shutdownNow: cfg.ShutdownNow,
 		sec:         cfg.Security,
 	}
 }
@@ -108,10 +109,10 @@ func (c *Client) Connect() error {
 	addr := net.JoinHostPort(c.host, strconv.Itoa(c.port))
 	dialer := &net.Dialer{Timeout: time.Duration(c.timeout) * time.Second}
 	conn, err := dialWithRetry(ctx, dialer, proto, addr, c.retries, func(attempt int, wait time.Duration, err error) {
-		fmt.Println(cliInfo.Render(fmt.Sprintf("↻  %s: %v — retry %d/%d in %s", addr, err, attempt, c.retries, wait)))
+		status(cliInfo.Render(fmt.Sprintf("↻  %s: %v — retry %d/%d in %s", addr, err, attempt, c.retries, wait)))
 	})
 	if err != nil {
-		fmt.Println(cliErr.Render(fmt.Sprintf("✗  %s: %v", addr, err)))
+		status(cliErr.Render(fmt.Sprintf("✗  %s: %v", addr, err)))
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -129,16 +130,16 @@ func (c *Client) Connect() error {
 
 	if c.sec.TLS || c.sec.PSK != "" {
 		secured, err := c.sec.clientHandshake(conn, func(fp string) {
-			fmt.Println(cliInfo.Render("⚠  server certificate not pinned (SHA-256 " + fp + "); use --pin to prevent MITM"))
+			status(cliInfo.Render("⚠  server certificate not pinned (SHA-256 " + fp + "); use --pin to prevent MITM"))
 		})
 		if err != nil {
-			fmt.Println(cliErr.Render(fmt.Sprintf("✗  %s: %v", addr, err)))
+			status(cliErr.Render(fmt.Sprintf("✗  %s: %v", addr, err)))
 			return err
 		}
 		conn = secured
 	}
 
-	fmt.Println(clientStyle.Render(fmt.Sprintf("✔  Connected to %s://%s", proto, addr)))
+	status(clientStyle.Render(fmt.Sprintf("✔  Connected to %s://%s", proto, addr)))
 
 	go func() { <-ctx.Done(); conn.Close() }()
 
@@ -154,24 +155,9 @@ func (c *Client) Connect() error {
 	case c.recvFile:
 		c.downloadFile(conn)
 	default:
-		c.relay(ctx, conn)
+		relayStdio(ctx, conn, c.shutdownNow, time.Duration(c.timeout)*time.Second)
 	}
 	return nil
-}
-
-// ── relay ─────────────────────────────────────────────────────────────────────
-
-func (c *Client) relay(ctx context.Context, conn net.Conn) {
-	const bufSize = 64 * 1024
-	done := make(chan struct{})
-	go func() {
-		buf := make([]byte, bufSize)
-		io.CopyBuffer(conn, os.Stdin, buf) //nolint:errcheck
-		close(done)
-	}()
-	buf := make([]byte, bufSize)
-	io.CopyBuffer(os.Stdout, conn, buf) //nolint:errcheck
-	<-done
 }
 
 // ── exec REPL ─────────────────────────────────────────────────────────────────

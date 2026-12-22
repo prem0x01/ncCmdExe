@@ -44,6 +44,8 @@ var (
 	verbose                               bool
 	timeout                               int
 	keepAlive                             bool
+	shutdownNow                           bool // -N
+	keepOpen                              bool // plain listener: keep accepting (--keep-open)
 	onceFlag                              bool // server: exit after the first connection (--once)
 	maxConns                              int
 	retries                               int
@@ -86,9 +88,11 @@ func streamRate(fps, quality int) error {
 var buildVersion = "dev"
 
 var rootCmd = &cobra.Command{
-	Use:     "ncCmdExe [host]",
-	Version: buildVersion,
-	Short:   "Netcat-style toolkit written in Go",
+	Use: "ncCmdExe [host] [port]",
+	// Main prints errors, once.
+	SilenceErrors: true,
+	Version:       buildVersion,
+	Short:         "Netcat-style toolkit written in Go",
 	Long: `
                       /$$$$$$                      /$$ /$$$$$$$$
                      /$$__  $$                    | $$| $$_____/
@@ -104,7 +108,8 @@ var rootCmd = &cobra.Command{
   ── Modes ────────────────────────────────────────────────────────────────────
 
   (no flags)                  Open the guided interface
-  -l                          Listen — plain relay
+  -l [port]                   Listen — plain relay, one connection (like nc)
+  -l [port] --keep-open       Listen — plain relay, keep accepting connections
   -l -s                       Listen — PTY bind shell (arrow keys, tab, etc.)
   -l -e "cmd"                 Listen — run fixed command on connect (classic -e)
   -l --exec-mode              Listen — interactive exec REPL with file transfer
@@ -112,7 +117,7 @@ var rootCmd = &cobra.Command{
   -l --stream --display 1     Listen — stream a specific monitor
   -l --stream --region X,Y,WxH   Listen — stream only a screen region
   -l --stream --scale 50      Listen — downscale streamed frames to 50%
-  <host>                      Connect — relay mode
+  <host> <port>               Connect — relay mode (like nc)
   <host> --exec-mode          Connect — interactive exec REPL
   <host> --exec-mode --upload <file>   Upload a file then drop to REPL
   <host> --exec-mode --recv   Receive a file from server
@@ -122,6 +127,8 @@ var rootCmd = &cobra.Command{
   ── Examples ─────────────────────────────────────────────────────────────────
 
   ncCmdExe                                  # guided interface
+  ncCmdExe -l 4444 > file                  # receive a file
+  ncCmdExe 10.0.0.5 4444 < file            # send a file
   ncCmdExe -l -p 4444 -s                   # PTY bind shell
   ncCmdExe -l -p 4444 --exec-mode          # exec REPL server
   ncCmdExe 10.0.0.5 -p 4444 --exec-mode    # exec REPL client (interactive)
@@ -137,6 +144,10 @@ var rootCmd = &cobra.Command{
 		cmd.SilenceUsage = true
 		portSetExplicitly = cmd.Flags().Changed("port")
 		portsSetExplicitly = cmd.Flags().Changed("ports")
+		args, err := netcatArgs(args)
+		if err != nil {
+			return err
+		}
 		noAction := computeNoAction()
 
 		if noAction && len(args) == 0 {
@@ -269,6 +280,8 @@ func init() {
 	f.IntVar(&retries, "retry", 0, "Client: retry a failed connect this many times with exponential backoff")
 	f.IntVar(&maxConns, "max-conns", 0, "Server: maximum simultaneous connections (0 = unlimited)")
 	f.StringVar(&maxFileStr, "max-file-size", "1G", "Largest file accepted from a peer, e.g. 500M, 2G (0 = unlimited)")
+	f.BoolVarP(&shutdownNow, "shutdown", "N", false, "Plain relay: tell the other side at once when input ends, instead of after it has been quiet for 2 seconds (nc -N)")
+	f.BoolVar(&keepOpen, "keep-open", false, "Plain listener: keep accepting connections instead of exiting after the first (nc -k)")
 	f.BoolVar(&onceFlag, "once", false, "Server (TCP): exit after the first peer that passes --tls/--psk; rejected peers do not count")
 
 	// Transport security
@@ -312,9 +325,62 @@ func init() {
 	f.BoolVar(&verbose, "verbose", false, "Verbose scan output")
 }
 
-// Execute is the entry point called from main.
-func Execute() error {
-	return rootCmd.Execute()
+// errReported marks a failure whose message is already on screen.
+var errReported = errors.New("already reported")
+
+// Main runs the program and returns its exit code.
+func Main() int {
+	err := rootCmd.Execute()
+	if err == nil {
+		return 0
+	}
+	if !errors.Is(err, errReported) {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+	}
+	return 1
+}
+
+// netcatArgs accepts nc's positional forms, "HOST PORT", "-l PORT" and
+// "-l ADDRESS PORT", and returns the arguments with the port taken out. With
+// -z and -S the port may be a list or range.
+func netcatArgs(args []string) ([]string, error) {
+	if len(args) > 2 {
+		return nil, fmt.Errorf("too many arguments: %s (expected at most HOST PORT)", strings.Join(args, " "))
+	}
+	if len(args) == 0 || len(args) == 1 && !listen {
+		return args, nil
+	}
+	last, rest := args[len(args)-1], args[:len(args)-1]
+	if !listen && (zeroIO || scan) {
+		if portsSetExplicitly || portSetExplicitly {
+			return nil, fmt.Errorf("the port is given twice: %q and by flag", last)
+		}
+		scanPorts, portsSetExplicitly = last, true
+		return rest, nil
+	}
+	n, err := strconv.Atoi(last)
+	if err != nil || n < 1 || n > 65535 {
+		return nil, fmt.Errorf("%q is not a port (1-65535)", last)
+	}
+	if portSetExplicitly {
+		return nil, fmt.Errorf("the port is given twice: %d and -p %d", n, port)
+	}
+	port, portSetExplicitly = n, true
+	if listen && len(rest) == 1 {
+		if bindAddr != "" {
+			return nil, fmt.Errorf("the listen address is given twice: %q and --bind %q", rest[0], bindAddr)
+		}
+		bindAddr = rest[0]
+		return nil, nil
+	}
+	return rest, nil
+}
+
+// singleSession reports whether a listener should stop after one connection.
+// A plain relay does, like nc: its stdin and stdout can only belong to one
+// peer. --keep-open, or a limit on simultaneous peers, asks for more.
+func singleSession(mode core.Mode) bool {
+	return mode == core.ModeRelay && !keepOpen && maxConns == 0
 }
 
 // ── TUI launcher ─────────────────────────────────────────────────────────────
@@ -351,7 +417,7 @@ func runTUI(target string) error {
 				sec.Bind = "127.0.0.1"
 			}
 			core.NewServer(core.ServerConfig{
-				Port: act.Port, Mode: mode, Security: sec,
+				Port: act.Port, Mode: mode, Security: sec, Once: mode == core.ModeRelay,
 				OnReady: func(fp string) { fmt.Println(ui.ShareCard(act, fp)) },
 			}).Start()
 			return nil
@@ -437,6 +503,9 @@ func handleActions(args []string) error {
 	if maxConns < 0 {
 		return fmt.Errorf("--max-conns must be >= 0")
 	}
+	if keepOpen && onceFlag {
+		return fmt.Errorf("--keep-open and --once contradict each other")
+	}
 	if scan && (listen || mode != core.ModeRelay) {
 		return fmt.Errorf("--scan cannot be combined with --listen or a mode flag")
 	}
@@ -457,7 +526,7 @@ func handleActions(args []string) error {
 
 	switch {
 	case listen:
-		cfg := core.ServerConfig{Port: port, UDP: udp, KeepAlive: keepAlive, Once: onceFlag, MaxConns: maxConns, Mode: mode, Command: execute, Security: sec}
+		cfg := core.ServerConfig{Port: port, UDP: udp, KeepAlive: keepAlive, Once: onceFlag || singleSession(mode), MaxConns: maxConns, Mode: mode, Command: execute, Security: sec, ShutdownNow: shutdownNow}
 		if mode == core.ModeStream {
 			opts, err := prepareStreamOptions(captureDisplay, captureRegion, captureScale, utils.ActiveDisplayCount())
 			if err != nil {
@@ -511,10 +580,13 @@ func handleActions(args []string) error {
 		}
 
 	case target != "":
-		core.NewClient(core.ClientConfig{
+		err := core.NewClient(core.ClientConfig{
 			Host: target, Port: port, UDP: udp, Timeout: timeout, KeepAlive: keepAlive, Retries: retries,
-			Mode: mode, SendFile: uploadFile, RecvFile: recvFile, Security: sec,
-		}).Connect() //nolint:errcheck // already printed
+			Mode: mode, SendFile: uploadFile, RecvFile: recvFile, Security: sec, ShutdownNow: shutdownNow,
+		}).Connect()
+		if err != nil {
+			return errReported
+		}
 
 	default:
 		return fmt.Errorf("nothing to do — run 'ncCmdExe --help'")

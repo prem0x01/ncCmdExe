@@ -53,6 +53,7 @@ type Server struct {
 	tlsCfg      *tls.Config
 	guard       *authGuard // lockout after repeated PSK failures
 	onReady     func(fingerprint string)
+	shutdownNow bool
 }
 
 // NewServer creates a Server from cfg.
@@ -71,6 +72,7 @@ func NewServer(cfg ServerConfig) *Server {
 		captureOpts: cfg.Capture,
 		sec:         cfg.Security,
 		onReady:     cfg.OnReady,
+		shutdownNow: cfg.ShutdownNow,
 		guard:       newAuthGuard(5, 5*time.Minute, 5*time.Minute),
 	}
 }
@@ -82,7 +84,7 @@ func (s *Server) Start() {
 
 	bind, defaulted := s.bindHost()
 	if defaulted && s.onReady == nil {
-		fmt.Println(srvInfo.Render("Command-running mode: listening on loopback only. Use --bind <addr> (e.g. 0.0.0.0) to accept remote connections."))
+		status(srvInfo.Render("Command-running mode: listening on loopback only. Use --bind <addr> (e.g. 0.0.0.0) to accept remote connections."))
 	}
 	addr := net.JoinHostPort(bind, strconv.Itoa(s.port))
 	if s.udp {
@@ -98,15 +100,15 @@ func (s *Server) Start() {
 		}
 		s.tlsCfg, fingerprint = cfg, fp
 		if s.onReady == nil {
-			fmt.Println(srvInfo.Render("TLS enabled. Certificate SHA-256: " + fp))
-			fmt.Println(srvInfo.Render("Clients can verify it with --pin " + fp))
+			status(srvInfo.Render("TLS enabled. Certificate SHA-256: " + fp))
+			status(srvInfo.Render("Clients can verify it with --pin " + fp))
 		}
 	}
 	if s.dangerousMode() && s.sec.PSK == "" {
-		fmt.Println(srvWarn.Render("WARNING: this mode gives the peer command execution and no --psk is set; anyone who can reach the port gets a shell."))
+		status(srvWarn.Render("WARNING: this mode gives the peer command execution and no --psk is set; anyone who can reach the port gets a shell."))
 	}
 	if s.dangerousMode() && !s.sec.TLS {
-		fmt.Println(srvWarn.Render("WARNING: traffic is not encrypted (use --tls)."))
+		status(srvWarn.Render("WARNING: traffic is not encrypted (use --tls)."))
 	}
 
 	lc := net.ListenConfig{Control: setReusePort}
@@ -119,8 +121,8 @@ func (s *Server) Start() {
 	if s.onReady != nil {
 		s.onReady(fingerprint)
 	} else {
-		fmt.Println(serverStyle.Render(fmt.Sprintf("Listening on tcp://%s  [%s]", addr, s.activeMode())))
-		fmt.Println(srvInfo.Render("Waiting for connections… Ctrl+C to stop."))
+		status(serverStyle.Render(fmt.Sprintf("Listening on tcp://%s  [%s]", addr, s.activeMode())))
+		status(srvInfo.Render("Waiting for connections… Ctrl+C to stop."))
 	}
 
 	go func() { <-ctx.Done(); listener.Close() }()
@@ -135,15 +137,20 @@ func (s *Server) Start() {
 		if err != nil {
 			select {
 			case <-ctx.Done():
-				fmt.Println(srvInfo.Render("Shutting down."))
+				status(srvInfo.Render("Shutting down."))
 				return
 			default:
 				log.Printf("accept: %v", err)
 				continue
 			}
 		}
-		fmt.Println(serverStyle.Render(fmt.Sprintf("↳ connection from %s", conn.RemoteAddr())))
+		status(serverStyle.Render(fmt.Sprintf("↳ connection from %s", conn.RemoteAddr())))
 		if s.once {
+			if s.tlsCfg == nil && s.sec.PSK == "" {
+				// Nobody can be rejected, so this is the one session. Stop
+				// listening, so that others are refused instead of left hanging.
+				listener.Close()
+			}
 			// Handle synchronously, then exit — but only once a peer got past
 			// the TLS/PSK handshake, so a scanner or a wrong key cannot
 			// consume the one-shot listener.
@@ -163,7 +170,7 @@ func (s *Server) Start() {
 				s.handleConnection(ctx, conn)
 			}()
 		default:
-			fmt.Println(srvWarn.Render(fmt.Sprintf("✗ %s refused: --max-conns %d reached", conn.RemoteAddr(), s.maxConns)))
+			status(srvWarn.Render(fmt.Sprintf("✗ %s refused: --max-conns %d reached", conn.RemoteAddr(), s.maxConns)))
 			conn.Close()
 		}
 	}
@@ -211,9 +218,10 @@ func (s *Server) startUDP(ctx context.Context, addr string) {
 	}
 	defer pc.Close()
 
-	fmt.Println(serverStyle.Render(fmt.Sprintf("Listening on udp://%s", addr)))
+	status(serverStyle.Render(fmt.Sprintf("Listening on udp://%s", addr)))
 	go func() { <-ctx.Done(); pc.Close() }()
 
+	lastPeer := ""
 	buf := make([]byte, 64*1024)
 	for {
 		n, raddr, err := pc.ReadFrom(buf)
@@ -232,7 +240,12 @@ func (s *Server) startUDP(ctx context.Context, addr string) {
 			out := runCommand(s.execute)
 			pc.WriteTo(out, raddr) //nolint:errcheck
 		} else {
-			fmt.Printf("[%s] %s", raddr, string(data))
+			// Data goes to stdout untouched; who sent it goes to stderr.
+			if from := raddr.String(); from != lastPeer {
+				lastPeer = from
+				status(serverStyle.Render("↳ datagrams from " + from))
+			}
+			os.Stdout.Write(data) //nolint:errcheck
 		}
 	}
 }
@@ -243,6 +256,8 @@ func (s *Server) startUDP(ctx context.Context, addr string) {
 // by the TLS/PSK handshake and true once the session actually ran.
 func (s *Server) handleConnection(ctx context.Context, conn net.Conn) bool {
 	defer conn.Close()
+	// Ctrl+C must end a running session too, not only the wait for one.
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
 
 	if s.keepAlive {
 		if tcp, ok := conn.(*net.TCPConn); ok {
@@ -255,14 +270,14 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) bool {
 	if s.tlsCfg != nil || s.sec.PSK != "" {
 		host := hostOf(conn.RemoteAddr())
 		if s.sec.PSK != "" && s.guard != nil && s.guard.blocked(host) {
-			fmt.Println(srvWarn.Render(fmt.Sprintf("✗ %s refused: locked out after repeated failed passwords", host)))
+			status(srvWarn.Render(fmt.Sprintf("✗ %s refused: locked out after repeated failed passwords", host)))
 			return false
 		}
 		secured, err := s.sec.serverHandshake(conn, s.tlsCfg)
 		if err != nil {
-			fmt.Println(srvWarn.Render(fmt.Sprintf("✗ %s rejected: %v", conn.RemoteAddr(), err)))
+			status(srvWarn.Render(fmt.Sprintf("✗ %s rejected: %v", conn.RemoteAddr(), err)))
 			if s.guard != nil && errors.Is(err, errAuthFailed) && s.guard.fail(host) {
-				fmt.Println(srvWarn.Render(fmt.Sprintf("✗ %s locked out for 5 minutes", host)))
+				status(srvWarn.Render(fmt.Sprintf("✗ %s locked out for 5 minutes", host)))
 			}
 			return false
 		}
@@ -284,7 +299,7 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) bool {
 	case s.execute != "":
 		s.executeCommand(conn, s.execute) // single fixed command
 	default:
-		s.relay(ctx, conn) // plain relay
+		relayStdio(ctx, conn, s.shutdownNow, 0) // plain relay
 	}
 	return true
 }
@@ -294,11 +309,11 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) bool {
 // streamScreen pipelines capture → send with a 1-deep channel so the sender
 // always ships the freshest frame and the encoder is never network-blocked.
 func (s *Server) streamScreen(ctx context.Context, conn net.Conn) {
-	fmt.Println(srvInfo.Render("Screen streaming → sending frames…"))
+	status(srvInfo.Render("Screen streaming → sending frames…"))
 
 	src, err := stream.NewSource(ctx, s.captureOpts)
 	if err != nil {
-		fmt.Println(srvWarn.Render(fmt.Sprintf("stream: %v", err)))
+		status(srvWarn.Render(fmt.Sprintf("stream: %v", err)))
 		return
 	}
 	defer src.Close()
@@ -333,7 +348,7 @@ func (s *Server) sendFrames(ctx context.Context, conn net.Conn, src stream.Sourc
 					return
 				}
 				if errors.Is(err, stream.ErrSourceEnded) {
-					fmt.Println(srvWarn.Render(fmt.Sprintf("stream: %v", err)))
+					status(srvWarn.Render(fmt.Sprintf("stream: %v", err)))
 					return
 				}
 				errCount++
@@ -342,7 +357,7 @@ func (s *Server) sendFrames(ctx context.Context, conn net.Conn, src stream.Sourc
 					sleep = 2 * time.Second
 				}
 				if errCount == 1 {
-					fmt.Println(srvWarn.Render(fmt.Sprintf("capture: %v", err)))
+					status(srvWarn.Render(fmt.Sprintf("capture: %v", err)))
 				}
 				select {
 				case <-time.After(sleep):
@@ -373,7 +388,7 @@ func (s *Server) sendFrames(ctx context.Context, conn net.Conn, src stream.Sourc
 				return
 			}
 			if err := protocol.SendPacket(conn, protocol.MsgFrame, frame); err != nil {
-				fmt.Println(srvInfo.Render("Stream client disconnected."))
+				status(srvInfo.Render("Stream client disconnected."))
 				return
 			}
 		}
@@ -404,19 +419,6 @@ func (s *Server) executeCommand(conn net.Conn, command string) {
 }
 
 // ── relay ─────────────────────────────────────────────────────────────────────
-
-func (s *Server) relay(ctx context.Context, conn net.Conn) {
-	const bufSize = 64 * 1024
-	go func() {
-		buf := make([]byte, bufSize)
-		io.CopyBuffer(conn, os.Stdin, buf) //nolint:errcheck
-	}()
-	buf := make([]byte, bufSize)
-	io.CopyBuffer(os.Stdout, conn, buf) //nolint:errcheck
-	// Return as soon as the peer is gone. Waiting for stdin to reach EOF would
-	// keep this session (and its --max-conns slot, or --once) alive forever on
-	// a terminal; the stdin reader exits on its next failed write.
-}
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 

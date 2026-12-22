@@ -30,7 +30,7 @@ Device A shares its terminal and gets an invite code. Device B pastes the code
 and has a shell on Device A. Address, password, encryption and identity check are all
 in the code.
 
-![Device A shares its terminal, Device B joins with the invite code](./assets/demo.gif)
+![Device A shares its terminal, Device B joins with the invite code](./assets/demo-share.gif)
 
 | Start: three choices | Share: secure by default | Scan: open ports |
 |---|---|---|
@@ -85,12 +85,36 @@ Every example below uses two terminals: one for the listener (`-l`), one for the
 
 ```bash
 # terminal 1 — listen
-./ncCmdExe -l -p 4444
+./ncCmdExe -l 4444
 
 # terminal 2 — connect
-./ncCmdExe 127.0.0.1 -p 4444
+./ncCmdExe 127.0.0.1 4444
 ```
 Anything typed on one side is streamed to the other. Good for quick data transfer or debugging raw TCP.
+
+It works in pipes and scripts too. Only the other side's data goes to stdout;
+messages go to stderr, and a failed connection exits with code 1.
+
+```bash
+./ncCmdExe -l 4444 > backup.tar                 # receive a file
+./ncCmdExe -N 10.0.0.5 4444 < backup.tar        # send it (-N: exit as soon as it is sent)
+printf 'GET / HTTP/1.0\r\n\r\n' | ./ncCmdExe example.com 80
+```
+
+A plain listener handles one connection and exits, like `nc`. Use `--keep-open`
+to keep accepting.
+
+Coming from `nc`, these differ:
+
+| `nc` | Here |
+|---|---|
+| `-k` keep listening | `--keep-open` (`-k` is TCP keep-alive) |
+| `-v` verbose | on by default, on stderr (`-v` prints the version) |
+| `-s` source address | not available (`-s` serves a shell) |
+| `-w` timeout | `-t` (connecting only) |
+| `-N` shut down after EOF | same; without it, after the other side has been quiet for 2 seconds |
+| `-u -l` replies to the sender | receives only |
+| `-n`, `-U`, `-X`/`-x`, `-4`/`-6` | not available |
 
 ### Interactive exec REPL (`--exec-mode`)
 
@@ -251,7 +275,7 @@ Things to know:
 - A connected client can still download any file the server user can read
   (`!download <path>`) in `--exec-mode`. Only connect to servers you trust, and only
   let trusted clients connect to yours.
-- `--udp` supports plain relay (datagrams are printed) and `-e` (one command run per
+- `--udp` supports plain relay (datagrams are written to stdout as they arrive) and `-e` (one command run per
   datagram). Shell, exec-mode, tty and stream need TCP, and `--tls`/`--psk` are TCP only.
   There is no authentication on UDP.
 - Wire format: frames are `type(1) | length(4, big-endian) | payload`. Control
