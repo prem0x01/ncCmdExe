@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -469,6 +470,13 @@ func (s *Scanner) OpenPorts(host, portRange string) ([]int, error) {
 }
 
 func (s *Scanner) ScanHostWithResults(host, portRange string) []ScanResult {
+	return s.ScanLive(context.Background(), host, portRange, nil)
+}
+
+// ScanLive scans host and calls onPort after every probe with the number of
+// ports done, the total, and the result if that port was open (else nil).
+// onPort calls never overlap. Cancelling ctx skips the remaining ports.
+func (s *Scanner) ScanLive(ctx context.Context, host, portRange string, onPort func(done, total int, open *ScanResult)) []ScanResult {
 	ports, err := s.parsePorts(portRange)
 	if err != nil {
 		return nil
@@ -477,15 +485,33 @@ func (s *Scanner) ScanHostWithResults(host, portRange string) []ScanResult {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 
-	sem := make(chan struct{}, 50)
+	done := 0
+	finish := func(open *ScanResult) {
+		mu.Lock()
+		defer mu.Unlock()
+		done++
+		if open != nil {
+			results = append(results, *open)
+		}
+		if onPort != nil {
+			onPort(done, len(ports), open)
+		}
+	}
+
+	sem := make(chan struct{}, max(s.maxWorkers, 1))
 
 	for _, port := range ports {
+		sem <- struct{}{}
+		if ctx.Err() != nil {
+			break
+		}
 		wg.Add(1)
 		go func(p int) {
 			defer wg.Done()
-			sem <- struct{}{}
 			defer func() { <-sem }()
 
+			var open *ScanResult
+			defer func() { finish(open) }()
 			if s.isPortOpen(host, p) {
 				service := s.getServiceName(p)
 				version := ""
@@ -493,14 +519,7 @@ func (s *Scanner) ScanHostWithResults(host, portRange string) []ScanResult {
 					version = s.detectVersion(host, p)
 				}
 
-				mu.Lock()
-				results = append(results, ScanResult{
-					Port:    p,
-					Service: service,
-					Version: version,
-					Open:    true,
-				})
-				mu.Unlock()
+				open = &ScanResult{Port: p, Service: service, Version: version, Open: true}
 			}
 		}(port)
 	}

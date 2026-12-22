@@ -168,7 +168,17 @@ and the partial file removed.
 ```bash
 ./ncCmdExe
 ```
-Walks you through connect/listen/scan/shell options interactively.
+Asks one small question at a time: share this computer, connect to one, or scan.
+
+- **Share** picks a port, a password and encryption for you, then prints an
+  invite code. You can change any of them before starting.
+- **Connect** takes that code and has nothing else to ask. The code carries the
+  address, the password and the certificate fingerprint, so the other computer's
+  identity is checked too. You can also type an address, or run
+  `./ncCmdExe HOST:PORT`.
+
+An invite code works for anyone who has it while sharing is on: send it
+privately. Set `NCCMDEXE_NO_ANIM=1` to turn the animations off.
 
 ---
 

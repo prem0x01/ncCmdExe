@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"os"
@@ -88,7 +89,7 @@ var rootCmd = &cobra.Command{
 
   ── Modes ────────────────────────────────────────────────────────────────────
 
-  (no flags)                  Open the interactive TUI menu
+  (no flags)                  Open the guided interface
   -l                          Listen — plain relay
   -l -s                       Listen — PTY bind shell (arrow keys, tab, etc.)
   -l -e "cmd"                 Listen — run fixed command on connect (classic -e)
@@ -106,7 +107,7 @@ var rootCmd = &cobra.Command{
 
   ── Examples ─────────────────────────────────────────────────────────────────
 
-  ncCmdExe                                  # TUI menu
+  ncCmdExe                                  # guided interface
   ncCmdExe -l -p 4444 -s                   # PTY bind shell
   ncCmdExe -l -p 4444 --exec-mode          # exec REPL server
   ncCmdExe 10.0.0.5 -p 4444 --exec-mode    # exec REPL client (interactive)
@@ -125,12 +126,12 @@ var rootCmd = &cobra.Command{
 		noAction := computeNoAction()
 
 		if noAction && len(args) == 0 {
-			runTUI("")
-			return nil
+			return runTUI("")
 		}
-		if noAction && len(args) == 1 {
-			runTUI(args[0])
-			return nil
+		// "HOST -p PORT" is a complete instruction (classic netcat), so only a
+		// lone HOST, HOST:PORT or invite code opens the guided flow.
+		if noAction && len(args) == 1 && !portSetExplicitly {
+			return runTUI(args[0])
 		}
 		return handleActions(args)
 	},
@@ -301,43 +302,48 @@ func Execute() error {
 
 // ── TUI launcher ─────────────────────────────────────────────────────────────
 
-func runTUI(prefillConnect string) {
+// runTUI runs the guided interface, then whatever was chosen in it. If a
+// connection cannot be made it reopens on the review screen with the reason,
+// so one wrong digit does not mean starting over.
+func runTUI(target string) error {
 	m := ui.NewModel()
-	if prefillConnect != "" {
-		m.StateToConnect(prefillConnect)
+	if target != "" {
+		m = m.WithTarget(target)
 	}
-
-	p := tea.NewProgram(m, tea.WithAltScreen())
-	final, err := p.Run()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "TUI error: %v\n", err)
-		os.Exit(1)
+	modes := map[string]core.Mode{
+		ui.KindTerminal: core.ModeTTY,
+		ui.KindCommands: core.ModeExecREPL,
+		ui.KindScreen:   core.ModeStream,
+		ui.KindRaw:      core.ModeRelay,
 	}
-
-	act := final.(ui.Model).Action()
-	srvMode := map[string]core.Mode{
-		"remote-shell-server": core.ModeTTY,
-		"listen":              core.ModeRelay,
-		"shell":               core.ModeShell,
-		"exec-server":         core.ModeExecREPL,
-		"stream-send":         core.ModeStream,
-	}
-	cliMode := map[string]core.Mode{
-		"remote-shell-client": core.ModeTTY,
-		"connect":             core.ModeRelay,
-		"exec-client":         core.ModeExecREPL,
-		"stream-recv":         core.ModeStream,
-	}
-	sec := core.Security{TLS: act.TLS, PSK: act.PSK}
-	if m, ok := srvMode[act.Kind]; ok {
-		// BindAll keeps "all interfaces" only when the user chose it (or the mode
-		// cannot run commands); otherwise command-running modes stay on loopback.
-		sec.BindAll = act.Network
-		core.NewServer(core.ServerConfig{Port: act.Port, Mode: m, Security: sec}).Start()
-		return
-	}
-	if m, ok := cliMode[act.Kind]; ok {
-		core.NewClient(core.ClientConfig{Host: act.Host, Port: act.Port, Timeout: 5, Mode: m, Security: sec}).Connect()
+	for {
+		final, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
+		if err != nil {
+			return fmt.Errorf("interface: %w", err)
+		}
+		m = final.(ui.Model)
+		act := m.Action()
+		mode, chosen := modes[act.Kind]
+		if !chosen {
+			return nil // the user quit
+		}
+		sec := core.Security{TLS: act.TLS, PSK: act.PSK, Pin: act.Pin}
+		if act.Share {
+			sec.BindAll = act.Network
+			if !act.Network {
+				sec.Bind = "127.0.0.1"
+			}
+			core.NewServer(core.ServerConfig{
+				Port: act.Port, Mode: mode, Security: sec,
+				OnReady: func(fp string) { fmt.Println(ui.ShareCard(act, fp)) },
+			}).Start()
+			return nil
+		}
+		err = core.NewClient(core.ClientConfig{Host: act.Host, Port: act.Port, Timeout: 5, Mode: mode, Security: sec}).Connect()
+		if err == nil || errors.Is(err, context.Canceled) {
+			return nil
+		}
+		m = m.Resume(core.ExplainConnect(err))
 	}
 }
 
@@ -486,7 +492,7 @@ func handleActions(args []string) error {
 		core.NewClient(core.ClientConfig{
 			Host: target, Port: port, UDP: udp, Timeout: timeout, KeepAlive: keepAlive, Retries: retries,
 			Mode: mode, SendFile: uploadFile, RecvFile: recvFile, Security: sec,
-		}).Connect()
+		}).Connect() //nolint:errcheck // already printed
 
 	default:
 		return fmt.Errorf("nothing to do — run 'ncCmdExe --help'")
