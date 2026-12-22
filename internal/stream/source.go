@@ -35,6 +35,10 @@ func (pollSource) Close() error { return nil }
 // the silent PipeWire capture cannot be used.
 var ErrNeedsSilentCapture = errors.New("silent screen capture unavailable")
 
+// ErrSourceEnded is wrapped by Next when the source is finished for good, for
+// example because the user stopped sharing the screen. Retrying cannot help.
+var ErrSourceEnded = errors.New("screen capture ended")
+
 // NewSource picks the capture method. On Wayland the only screenshot API the
 // desktop offers plays the shutter sound and flashes on every frame, so the
 // default there is the ScreenCast portal (what screen sharing uses). If that

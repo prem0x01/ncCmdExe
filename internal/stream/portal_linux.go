@@ -190,7 +190,12 @@ func (p *portalSource) open(ctx context.Context, gst string) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case f := <-p.frames:
-		p.frames <- f // keep it for the first Next call
+		// Keep it for the first Next call, unless pump already queued a
+		// newer one (a blocking send would then hang forever).
+		select {
+		case p.frames <- f:
+		default:
+		}
 		return nil
 	}
 }
@@ -239,7 +244,7 @@ func (p *portalSource) failure() error {
 	if msg == "" && p.err != nil {
 		msg = p.err.Error()
 	}
-	return fmt.Errorf("GStreamer pipeline stopped: %s", msg)
+	return fmt.Errorf("%w: GStreamer pipeline stopped: %s", ErrSourceEnded, msg)
 }
 
 func (p *portalSource) Next(ctx context.Context) ([]byte, error) {
