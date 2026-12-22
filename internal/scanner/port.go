@@ -57,6 +57,7 @@ type Scanner struct {
 	rateLimit      time.Duration
 	retries        int
 	proxyURL       string
+	family         string
 }
 
 type ScannerConfig struct {
@@ -71,6 +72,7 @@ type ScannerConfig struct {
 	RateLimit      time.Duration
 	Retries        int
 	ProxyURL       string
+	Family         string // "4" or "6": only that IP version
 }
 
 func New(config ScannerConfig) *Scanner {
@@ -103,6 +105,7 @@ func New(config ScannerConfig) *Scanner {
 		rateLimit:      config.RateLimit,
 		retries:        config.Retries,
 		proxyURL:       config.ProxyURL,
+		family:         config.Family,
 	}
 }
 
@@ -311,23 +314,30 @@ func (s *Scanner) scanPorts(host string, ports []int) []ScanResult {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			state, rtt := s.probePort(host, p)
+			proto, probe, service := "tcp", s.probePort, s.getServiceName(p)
+			if s.scanType == UDPScan {
+				proto, probe, service = "udp", s.probeUDP, udpServices[p]
+				if service == "" {
+					service = "unknown"
+				}
+			}
+			state, rtt := probe(host, p)
 			open := state == "open"
 
 			result := ScanResult{
 				Host:         host,
 				Port:         p,
-				Protocol:     "tcp",
-				Service:      s.getServiceName(p),
+				Protocol:     proto,
+				Service:      service,
 				Open:         open,
-				Filtered:     state == "filtered",
+				Filtered:     state == "filtered" || state == StateNoReply,
 				State:        state,
 				ResponseTime: rtt,
 				Timestamp:    time.Now(),
 			}
 
 			if open {
-				if s.version {
+				if s.version && proto == "tcp" {
 					result.Version = s.detectVersion(host, p)
 				}
 			}
@@ -342,16 +352,17 @@ func (s *Scanner) scanPorts(host string, ports []int) []ScanResult {
 				if open {
 					stateStyle = openStyle
 					symbol = "✔️"
-				} else if state == "filtered" {
+				} else if result.Filtered {
 					stateStyle = warningStyle
 					symbol = "?"
 				}
-				fmt.Printf("%s %d/tcp\n", stateStyle.Render(symbol), p)
+				fmt.Printf("%s %d/%s\n", stateStyle.Render(symbol), p, proto)
 			}
 		}(port)
 	}
 
 	wg.Wait()
+	sort.Slice(results, func(i, j int) bool { return results[i].Port < results[j].Port })
 	return results
 }
 
@@ -360,7 +371,7 @@ func (s *Scanner) scanPorts(host string, ports []int) []ScanResult {
 // unreachable). rtt is always the measured elapsed time.
 func (s *Scanner) probePort(host string, port int) (state string, rtt time.Duration) {
 	start := time.Now()
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), s.timeout)
+	conn, err := net.DialTimeout("tcp"+s.family, net.JoinHostPort(host, strconv.Itoa(port)), s.timeout)
 	rtt = time.Since(start)
 	switch {
 	case err == nil:
@@ -455,18 +466,27 @@ func (s *Scanner) getServiceName(port int) string {
 // the open ones in ascending order. It prints nothing and skips host-alive
 // detection, which makes it suitable for a netcat -z style check.
 func (s *Scanner) OpenPorts(host, portRange string) ([]int, error) {
-	ports, err := s.parsePorts(portRange)
+	results, err := s.Check(host, portRange)
 	if err != nil {
-		return nil, fmt.Errorf("parse ports: %w", err)
+		return nil, err
 	}
 	var open []int
-	for _, r := range s.scanPorts(host, ports) {
+	for _, r := range results {
 		if r.Open {
 			open = append(open, r.Port)
 		}
 	}
-	sort.Ints(open)
 	return open, nil
+}
+
+// Check probes the given ports and returns every result in port order. Like
+// OpenPorts it prints nothing and skips host-alive detection.
+func (s *Scanner) Check(host, portRange string) ([]ScanResult, error) {
+	ports, err := s.parsePorts(portRange)
+	if err != nil {
+		return nil, fmt.Errorf("parse ports: %w", err)
+	}
+	return s.scanPorts(host, ports), nil
 }
 
 func (s *Scanner) ScanHostWithResults(host, portRange string) []ScanResult {
@@ -529,7 +549,7 @@ func (s *Scanner) ScanLive(ctx context.Context, host, portRange string, onPort f
 }
 
 func (s *Scanner) detectVersion(host string, port int) string {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), s.timeout)
+	conn, err := net.DialTimeout("tcp"+s.family, net.JoinHostPort(host, strconv.Itoa(port)), s.timeout)
 	if err != nil {
 		return ""
 	}
@@ -637,7 +657,11 @@ func (s *Scanner) displayResults(result *HostScanResult) {
 
 	printPorts(result.OpenPorts, "Open Ports", openStyle)
 	printPorts(result.ClosedPorts, "Closed Ports", closedStyle)
-	printPorts(result.FilteredPorts, "Filtered Ports", warningStyle)
+	filtered := "Filtered Ports"
+	if s.scanType == UDPScan {
+		filtered = "No reply (may be open, or blocked by a firewall)"
+	}
+	printPorts(result.FilteredPorts, filtered, warningStyle)
 
 	fmt.Println()
 }

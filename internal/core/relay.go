@@ -25,12 +25,17 @@ const halfCloseAfter = 2 * time.Second
 type relayOptions struct {
 	interactive bool          // in is a person typing: it never ends by itself
 	quiet       time.Duration // see halfCloseAfter; 0 = tell the peer at once (-N)
-	udpWait     time.Duration // UDP: how long to wait for a last reply
+	udpWait     time.Duration // UDP: how long to wait for a last reply; 0 = forever
+	idle        time.Duration // end the session after this long without traffic; 0 = never (-w)
 }
 
+// udpChunk is the largest datagram sent. Bigger ones are refused by some
+// systems, and the data in them would be lost.
+const udpChunk = 8 * 1024
+
 // relayStdio is the classic netcat session on this process's stdin and stdout.
-func relayStdio(ctx context.Context, conn net.Conn, shutdownNow bool, udpWait time.Duration) {
-	o := relayOptions{interactive: term.IsTerminal(int(os.Stdin.Fd())), quiet: halfCloseAfter, udpWait: udpWait}
+func relayStdio(ctx context.Context, conn net.Conn, shutdownNow bool, udpWait, idle time.Duration) {
+	o := relayOptions{interactive: term.IsTerminal(int(os.Stdin.Fd())), quiet: halfCloseAfter, udpWait: udpWait, idle: idle}
 	if shutdownNow {
 		o.quiet = 0
 	}
@@ -62,15 +67,42 @@ func relay(ctx context.Context, conn net.Conn, in io.Reader, out io.Writer, o re
 	sent, over := make(chan struct{}), make(chan struct{})
 	defer close(over)
 
+	var to io.Writer = conn
+	bufIn := bufSize
+	if !isStream {
+		bufIn = udpChunk
+		if in != nil {
+			in = struct{ io.Reader }{in} // hide WriteTo, which picks its own size
+		}
+	}
+	if o.idle > 0 {
+		sentAt := &activityWriter{w: conn}
+		to = sentAt
+		heard.touch()
+		sentAt.touch()
+		go func() {
+			for left := o.idle; left > 0; left = o.idle - min(heard.idle(), sentAt.idle()) {
+				select {
+				case <-time.After(left):
+				case <-over:
+					return
+				}
+			}
+			status(cliInfo.Render(fmt.Sprintf("Nothing sent or received for %s: closing.", o.idle)))
+			conn.Close()
+		}()
+	}
+
 	go func() {
 		var err error
 		if in != nil {
-			_, err = io.CopyBuffer(conn, in, make([]byte, bufSize))
+			_, err = io.CopyBuffer(to, in, make([]byte, bufIn))
 		}
 		heard.touch()
 		close(sent)
 		switch {
 		case err != nil: // the peer is gone
+		case !isStream && (o.udpWait <= 0 || o.idle > 0): // only silence or Ctrl+C ends it
 		case !isStream:
 			conn.SetReadDeadline(time.Now().Add(o.udpWait)) //nolint:errcheck
 		case in != nil:

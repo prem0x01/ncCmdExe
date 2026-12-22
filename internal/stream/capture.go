@@ -41,6 +41,9 @@ type CaptureOptions struct {
 	// AllowScreenshots lets Wayland sessions fall back to per-frame
 	// screenshots (shutter sound and flash) when silent capture is unavailable.
 	AllowScreenshots bool
+
+	// Remember asks a Wayland desktop to approve once instead of every time.
+	Remember bool
 }
 
 func (o CaptureOptions) fps() int {

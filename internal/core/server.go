@@ -54,6 +54,9 @@ type Server struct {
 	guard       *authGuard // lockout after repeated PSK failures
 	onReady     func(fingerprint string)
 	shutdownNow bool
+	idle        time.Duration
+	family      string // "", "4" or "6"
+	unixPath    string
 }
 
 // NewServer creates a Server from cfg.
@@ -73,6 +76,9 @@ func NewServer(cfg ServerConfig) *Server {
 		sec:         cfg.Security,
 		onReady:     cfg.OnReady,
 		shutdownNow: cfg.ShutdownNow,
+		idle:        cfg.Idle,
+		family:      cfg.Family,
+		unixPath:    cfg.UnixPath,
 		guard:       newAuthGuard(5, 5*time.Minute, 5*time.Minute),
 	}
 }
@@ -83,7 +89,7 @@ func (s *Server) Start() {
 	defer stop()
 
 	bind, defaulted := s.bindHost()
-	if defaulted && s.onReady == nil {
+	if defaulted && s.onReady == nil && s.unixPath == "" {
 		status(srvInfo.Render("Command-running mode: listening on loopback only. Use --bind <addr> (e.g. 0.0.0.0) to accept remote connections."))
 	}
 	addr := net.JoinHostPort(bind, strconv.Itoa(s.port))
@@ -112,16 +118,27 @@ func (s *Server) Start() {
 	}
 
 	lc := net.ListenConfig{Control: setReusePort}
-	listener, err := lc.Listen(ctx, "tcp", addr)
+	proto, network := "tcp", "tcp"+s.family
+	if s.unixPath != "" {
+		lc.Control = nil // SO_REUSEPORT is for ports
+		proto, network, addr = "unix", "unix", s.unixPath
+	}
+	listener, err := lc.Listen(ctx, network, addr)
 	if err != nil {
 		log.Fatalf("listen %s: %v", addr, err)
 	}
 	defer listener.Close()
+	if s.unixPath != "" && s.dangerousMode() {
+		// The file's permissions decide who gets to run commands.
+		if err := os.Chmod(s.unixPath, 0o600); err != nil {
+			log.Fatalf("listen %s: %v", addr, err) //nolint:gocritic // exiting anyway
+		}
+	}
 
 	if s.onReady != nil {
 		s.onReady(fingerprint)
 	} else {
-		status(serverStyle.Render(fmt.Sprintf("Listening on tcp://%s  [%s]", addr, s.activeMode())))
+		status(serverStyle.Render(fmt.Sprintf("Listening on %s://%s  [%s]", proto, addr, s.activeMode())))
 		status(srvInfo.Render("Waiting for connections… Ctrl+C to stop."))
 	}
 
@@ -144,7 +161,11 @@ func (s *Server) Start() {
 				continue
 			}
 		}
-		status(serverStyle.Render(fmt.Sprintf("↳ connection from %s", conn.RemoteAddr())))
+		from := conn.RemoteAddr().String()
+		if s.unixPath != "" {
+			from = "a program on this computer"
+		}
+		status(serverStyle.Render("↳ connection from " + from))
 		if s.once {
 			if s.tlsCfg == nil && s.sec.PSK == "" {
 				// Nobody can be rejected, so this is the one session. Stop
@@ -181,6 +202,9 @@ func (s *Server) Start() {
 // (defaulted is true then) unless Security.BindAll opts out.
 func (s *Server) bindHost() (host string, defaulted bool) {
 	if s.sec.Bind == "" && s.dangerousMode() && !s.sec.BindAll {
+		if s.family == "6" {
+			return "::1", true
+		}
 		return "127.0.0.1", true
 	}
 	return s.sec.Bind, false
@@ -212,7 +236,7 @@ func (s *Server) activeMode() string {
 // ── UDP listener ──────────────────────────────────────────────────────────────
 
 func (s *Server) startUDP(ctx context.Context, addr string) {
-	pc, err := net.ListenPacket("udp", addr)
+	pc, err := net.ListenPacket("udp"+s.family, addr)
 	if err != nil {
 		log.Fatalf("udp listen %s: %v", addr, err)
 	}
@@ -220,6 +244,19 @@ func (s *Server) startUDP(ctx context.Context, addr string) {
 
 	status(serverStyle.Render(fmt.Sprintf("Listening on udp://%s", addr)))
 	go func() { <-ctx.Done(); pc.Close() }()
+
+	if s.once && s.execute == "" {
+		conn, err := acceptUDP(pc)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("udp read: %v", err)
+			}
+			return
+		}
+		status(serverStyle.Render(fmt.Sprintf("↳ datagrams from %s", conn.RemoteAddr())))
+		relayStdio(ctx, conn, false, 0, s.idle)
+		return
+	}
 
 	lastPeer := ""
 	buf := make([]byte, 64*1024)
@@ -299,7 +336,7 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) bool {
 	case s.execute != "":
 		s.executeCommand(conn, s.execute) // single fixed command
 	default:
-		relayStdio(ctx, conn, s.shutdownNow, 0) // plain relay
+		relayStdio(ctx, conn, s.shutdownNow, 0, s.idle) // plain relay
 	}
 	return true
 }
@@ -410,15 +447,25 @@ func (s *Server) executeCommand(conn net.Conn, command string) {
 	}
 	cmd := exec.Command(parts[0], parts[1:]...)
 	cmd.Env = cleanEnv()
-	cmd.Stdin = conn
 	cmd.Stdout = NewFlusher(conn)
 	cmd.Stderr = NewFlusher(conn)
-	if err := cmd.Run(); err != nil {
+	// Not cmd.Stdin = conn: Run would then wait for the peer to hang up even
+	// after the command has finished.
+	stdin, err := cmd.StdinPipe()
+	if err == nil {
+		err = cmd.Start()
+	}
+	if err == nil {
+		go func() {
+			io.Copy(stdin, conn) //nolint:errcheck
+			stdin.Close()
+		}()
+		err = cmd.Wait()
+	}
+	if err != nil {
 		fmt.Fprintf(conn, "[error] %v\n", err)
 	}
 }
-
-// ── relay ─────────────────────────────────────────────────────────────────────
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 

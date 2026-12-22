@@ -18,6 +18,7 @@ type ForwardConfig struct {
 	Listen      string        // host:port to listen on
 	Target      string        // host:port to connect to
 	DialTimeout time.Duration // per-connection dial timeout (default 10s)
+	Family      string        // "4" or "6": only that IP version
 	MaxConns    int           // concurrent connections (0 = unlimited)
 	Logf        func(format string, args ...any)
 }
@@ -108,7 +109,7 @@ func NewForwarder(cfg ForwardConfig) (*Forwarder, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
-	ln, err := net.Listen("tcp", cfg.Listen)
+	ln, err := net.Listen("tcp"+cfg.Family, cfg.Listen)
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +162,7 @@ func (f *Forwarder) Serve(ctx context.Context) error {
 func (f *Forwarder) relay(ctx context.Context, in net.Conn) {
 	defer in.Close()
 	d := net.Dialer{Timeout: f.cfg.DialTimeout}
-	out, err := d.DialContext(ctx, "tcp", f.cfg.Target)
+	out, err := d.DialContext(ctx, "tcp"+f.cfg.Family, f.cfg.Target)
 	if err != nil {
 		f.cfg.Logf("%s -> %s failed: %v", in.RemoteAddr(), f.cfg.Target, err)
 		return
