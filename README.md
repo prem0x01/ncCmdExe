@@ -18,14 +18,26 @@ A modern, powerful tool for network interaction and debugging, written in Go —
 -  **Command Execution**
 -  **Interactive Shell Mode**
 -  **Port Scanning with Version Detection**
--  **Modern TUI interface using BubbleTea**
+-  **Guided terminal interface with one-paste invite codes**
 -  **UDP / TCP Protocol Switching**
 -  **Verbose & Keep-Alive Options**
 
 ---
-![Terminal Preview](./assets/help.jpg)
 
-![After geting connection](./assets/connection.jpg)
+## 🎬 See it in action
+
+One computer shares its terminal and gets an invite code. The other pastes the
+code and has a shell. Address, password, encryption and identity check are all
+in the code.
+
+![Sharing a terminal on one computer and joining it from another with an invite code](./assets/demo.gif)
+
+| Start: three choices | Share: secure by default | Scan: open ports |
+|---|---|---|
+| ![Start screen: share, connect or scan](./assets/home.png) | ![Review screen: encrypted and password protected](./assets/share.png) | ![Scan results listing four open ports](./assets/scan.png) |
+
+Run `./ncCmdExe` with no flags to get this interface. Details are
+[further down](#no-flags--guided-interface).
 
 ## 📦 Installation
 
@@ -190,7 +202,7 @@ start to approve sharing a screen. If those pieces are missing, `--stream`
 stops with an explanation rather than taking noisy screenshots; pass
 `--stream-fallback` to accept them anyway. X11, Windows and macOS are unchanged.
 
-### No flags — TUI menu
+### No flags — guided interface
 
 ```bash
 ./ncCmdExe
