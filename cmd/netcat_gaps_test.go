@@ -256,6 +256,7 @@ func TestUnixSocketShellIsPrivate(t *testing.T) {
 func TestConflictingFlagsAreRefused(t *testing.T) {
 	for _, a := range []string{
 		"-4 -6 h 1", "-U", "-U a b", "-U -u p", "-U -4 p", "-x p -l 1", "-x p -u h 1", "-x p -X 4 h 1", "-w 0 h 1", "-w 1 -l -s 1", "-6 -S --range 1.1.1.1-1.1.1.2",
+		"-S -u -V 127.0.0.1", "-l --stream --remember-screen",
 	} {
 		p := start(t, nil, "ncx", strings.Fields(a)...)
 		if code := p.code(); code != 1 || !strings.HasPrefix(p.err.String(), "Error: ") {
@@ -278,5 +279,40 @@ func TestExecuteEndsWithTheCommand(t *testing.T) {
 	c.Wait()
 	if c.out.String() != "first\n" {
 		t.Errorf("client stdout %q", &c.out)
+	}
+}
+
+func TestUDPPortCheck(t *testing.T) {
+	t.Parallel()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	go func() {
+		b := make([]byte, 100)
+		for {
+			_, from, err := pc.ReadFrom(b)
+			if err != nil {
+				return
+			}
+			pc.WriteTo([]byte("hi"), from)
+		}
+	}()
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	_, open, _ := net.SplitHostPort(pc.LocalAddr().String())
+	_, quiet, _ := net.SplitHostPort(silent.LocalAddr().String())
+
+	p := start(t, nil, "ncx", "-z", "-u", "-w", "1", "127.0.0.1", open)
+	if code := p.code(); code != 0 || p.out.String() != "127.0.0.1 "+open+" open\n" {
+		t.Errorf("open: exit %d, %q", code, &p.out)
+	}
+	p = start(t, nil, "ncx", "-z", "-u", "-w", "1", "127.0.0.1", quiet)
+	if code := p.code(); code != 1 || p.out.Len() != 0 || !strings.Contains(p.err.String(), "no reply on UDP "+quiet) {
+		t.Errorf("silent: exit %d, %q, %q", code, &p.out, &p.err)
 	}
 }

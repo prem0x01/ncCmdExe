@@ -192,8 +192,20 @@ Same PTY experience as `--tty`, but launched from the listener side (`-l -s`) in
 ```
 
 Ports are reported `open`, `closed` (actively refused) or `filtered` (timed out),
-each with the measured round-trip time. TCP only. `--version` prints the build
+each with the measured round-trip time. `--version` prints the build
 version; service version detection moved from `-v` to `-V` / `--version-scan`.
+
+UDP works too, with `-u`:
+
+```bash
+./ncCmdExe -S -u 192.168.1.1                       # common UDP ports
+./ncCmdExe -z -u 192.168.1.1 53                    # exit 0 only if it answers
+```
+
+A UDP service that dislikes the question stays silent, exactly like a firewall
+does. Those ports are listed as "no reply" (`open|filtered` in JSON) rather than
+guessed. Long UDP ranges are unreliable, because most systems report closed ports
+only about once a second.
 
 ### Port forwarding (`-L`)
 
@@ -238,6 +250,11 @@ shutter sound, no flash. GNOME asks you once per
 start to approve sharing a screen. If those pieces are missing, `--stream`
 stops with an explanation rather than taking noisy screenshots; pass
 `--stream-fallback` to accept them anyway. X11, Windows and macOS are unchanged.
+
+To approve only once, add `--remember-screen` and, if the desktop's dialog offers
+it, choose to remember the selection. It requires `--psk`, because later viewers
+are let in without asking you. To be asked again, delete
+`~/.config/ncCmdExe/screen-approval`.
 
 ### No flags — guided interface
 

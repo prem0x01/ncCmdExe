@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
@@ -71,6 +72,7 @@ var (
 
 	captureDisplay int    // server: --stream — which display index to capture
 	captureRegion  string // server: --stream — absolute region "X,Y,WxH", overrides --display
+	rememberScreen bool   // server: --stream — approve once on Wayland
 	streamFallback bool   // server: --stream — allow noisy per-frame screenshots on Wayland
 	captureFPS     int    // server: --stream — frame-rate cap
 	captureQuality int    // server: --stream — JPEG quality 1-100
@@ -326,6 +328,7 @@ func init() {
 	f.BoolVar(&streaming, "stream", false, "Stream screen (server) / view stream (client)")
 	f.IntVar(&captureDisplay, "display", 0, "Display index to capture for --stream (0-based; ignored if --region is set)")
 	f.StringVar(&captureRegion, "region", "", "Capture only this absolute region for --stream: X,Y,WxH (e.g. 0,0,1280x720)")
+	f.BoolVar(&rememberScreen, "remember-screen", false, "Wayland: approve screen sharing once instead of every time; needs --psk")
 	f.BoolVar(&streamFallback, "stream-fallback", false, "Wayland: if silent screen capture is unavailable, take per-frame screenshots (plays the shutter sound and flashes)")
 	f.IntVar(&captureFPS, "fps", stream.DefaultFPS, "Most frames per second to send for --stream (1-60)")
 	f.IntVar(&captureQuality, "quality", stream.DefaultQuality, "JPEG quality for --stream (1-100); lower uses less bandwidth")
@@ -335,11 +338,11 @@ func init() {
 	f.BoolVar(&ttyMode, "tty", false, "Remote shell: serve PTY (-l) or attach with raw terminal (client)")
 
 	// Scanning
-	f.BoolVarP(&scan, "scan", "S", false, "Enable port scanning")
-	f.StringVar(&scanPorts, "ports", "1-1000", "Ports to scan (e.g. 80,443 or 1-1000)")
+	f.BoolVarP(&scan, "scan", "S", false, "Scan ports (add -u for UDP)")
+	f.StringVar(&scanPorts, "ports", "1-1000", "Ports to scan (e.g. 80,443 or 1-1000); with -u the default is a list of common UDP ports")
 	f.StringVar(&scanRange, "range", "", "IP range to scan (e.g. 192.168.1.1-192.168.1.254)")
 	f.BoolVarP(&version, "version-scan", "V", false, "Service version detection during scan")
-	f.BoolVarP(&zeroIO, "zero-io", "z", false, "Check which ports are open and exit (like nc -z): exit 0 if any are open, 1 if none; uses --ports, or -p if given alone")
+	f.BoolVarP(&zeroIO, "zero-io", "z", false, "Check which ports are open and exit (like nc -z): exit 0 if any are open, 1 if none; uses --ports, or -p if given alone; -u for UDP")
 	f.StringVarP(&forwardSp, "forward", "L", "", "Forward local connections to a remote host: [bind:]port:host:port (binds loopback unless --bind or bind: is given)")
 	f.BoolVar(&jsonOut, "json", false, "Scan: print results as JSON on stdout")
 	f.IntVar(&workers, "workers", 100, "Scan: number of concurrent probes")
@@ -588,7 +591,7 @@ func handleActions(args []string) error {
 	}
 
 	if zeroIO {
-		return runZeroIO(target, family, listen, scan, mode)
+		return runZeroIO(target, family, udp, listen, scan, mode)
 	}
 
 	switch {
@@ -605,6 +608,9 @@ func handleActions(args []string) error {
 			}
 			opts.FPS, opts.Quality = captureFPS, captureQuality
 			opts.AllowScreenshots = streamFallback
+			if opts.Remember = rememberScreen; rememberScreen && sec.PSK == "" {
+				return fmt.Errorf("--remember-screen needs --psk: without the approval dialog, anyone who can connect could watch your screen")
+			}
 			cfg.Capture = opts
 		}
 		core.NewServer(cfg).Start()
@@ -612,6 +618,21 @@ func handleActions(args []string) error {
 	case scan:
 		if workers < 1 {
 			return fmt.Errorf("--workers must be >= 1")
+		}
+		kind := scanner.TCPScan
+		if udp {
+			if version {
+				return fmt.Errorf("--version-scan is TCP only; drop --udp")
+			}
+			kind = scanner.UDPScan
+			if !portsSetExplicitly {
+				scanPorts = scanner.CommonUDPPorts
+			}
+			if target != "" {
+				if _, err := net.ResolveIPAddr("ip"+family, target); err != nil {
+					return err
+				}
+			}
 		}
 		format := ""
 		if jsonOut {
@@ -623,7 +644,10 @@ func handleActions(args []string) error {
 			Version:      version,
 			MaxWorkers:   workers,
 			OutputFormat: format,
-			Family:       family,
+			ScanType:     kind,
+			// The check for a live host uses TCP, which says nothing about UDP.
+			SKipHostDomain: udp,
+			Family:         family,
 		})
 		var out any
 		switch {
@@ -723,7 +747,7 @@ func runForward(spec, bind, family string) error {
 
 // runZeroIO implements -z: probe ports, print the open ones, and exit non-zero
 // when none are open so it can be used in scripts.
-func runZeroIO(target, family string, listening, scanning bool, mode core.Mode) error {
+func runZeroIO(target, family string, udp, listening, scanning bool, mode core.Mode) error {
 	if listening || scanning || mode != core.ModeRelay {
 		return fmt.Errorf("--zero-io cannot be combined with --listen, --scan or a mode flag")
 	}
@@ -737,21 +761,43 @@ func runZeroIO(target, family string, listening, scanning bool, mode core.Mode) 
 	if !portsSetExplicitly && portSetExplicitly {
 		ports = strconv.Itoa(port)
 	}
+	kind := scanner.TCPScan
+	if udp {
+		kind = scanner.UDPScan
+		if !portsSetExplicitly && !portSetExplicitly {
+			ports = scanner.CommonUDPPorts
+		}
+	}
+	if _, err := net.ResolveIPAddr("ip"+family, target); err != nil {
+		return err
+	}
 	sc := scanner.New(scanner.ScannerConfig{
 		Timeout:        time.Duration(timeout) * time.Second,
 		MaxWorkers:     workers,
 		SKipHostDomain: true,
+		ScanType:       kind,
 		Family:         family,
 	})
-	open, err := sc.OpenPorts(target, ports)
+	results, err := sc.Check(target, ports)
 	if err != nil {
 		return err
 	}
-	for _, p := range open {
-		fmt.Printf("%s %d open\n", target, p)
+	open := false
+	var silent []string
+	for _, r := range results {
+		switch {
+		case r.Open:
+			open = true
+			fmt.Printf("%s %d open\n", target, r.Port)
+		case r.State == scanner.StateNoReply:
+			silent = append(silent, strconv.Itoa(r.Port))
+		}
 	}
-	if len(open) == 0 {
-		os.Exit(1)
+	if len(silent) > 0 {
+		fmt.Fprintf(os.Stderr, "%s: no reply on UDP %s (may be open, or blocked by a firewall)\n", target, strings.Join(silent, ","))
+	}
+	if !open {
+		return errReported // the exit code is the answer
 	}
 	return nil
 }

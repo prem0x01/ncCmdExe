@@ -133,22 +133,39 @@ func (p *portalSource) open(ctx context.Context, gst string) error {
 	}
 	p.session = dbus.ObjectPath(h)
 
+	sources := map[string]dbus.Variant{
+		"types":       dbus.MakeVariant(uint32(1)), // monitors
+		"multiple":    dbus.MakeVariant(false),
+		"cursor_mode": dbus.MakeVariant(uint32(2)), // draw the cursor into the stream
+	}
+	approval := ""
+	if p.opts.Remember {
+		sources["persist_mode"] = dbus.MakeVariant(uint32(2)) // until revoked
+		// An approval is good for one use; the desktop then hands out the next.
+		if approval = takeApproval(); approval != "" {
+			sources["restore_token"] = dbus.MakeVariant(approval)
+		}
+	}
 	if _, err := p.request(ctx, 10*time.Second, castIface+".SelectSources", func(t string) []any {
-		return []any{p.session, opts(t, map[string]dbus.Variant{
-			"types":       dbus.MakeVariant(uint32(1)), // monitors
-			"multiple":    dbus.MakeVariant(false),
-			"cursor_mode": dbus.MakeVariant(uint32(2)), // draw the cursor into the stream
-		})}
+		return []any{p.session, opts(t, sources)}
 	}); err != nil {
 		return fmt.Errorf("ScreenCast.SelectSources: %w", err)
 	}
 
-	fmt.Fprintln(os.Stderr, "Approve the screen-sharing request on the desktop to start streaming…")
+	if approval == "" {
+		fmt.Fprintln(os.Stderr, "Approve the screen-sharing request on the desktop to start streaming…")
+	}
 	res, err = p.request(ctx, dialogLimit, castIface+".Start", func(t string) []any {
 		return []any{p.session, "", opts(t, nil)}
 	})
 	if err != nil {
 		return fmt.Errorf("ScreenCast.Start: %w", err)
+	}
+	if p.opts.Remember {
+		next, _ := res["restore_token"].Value().(string)
+		if err := saveApproval(next); err != nil {
+			fmt.Fprintf(os.Stderr, "Could not remember the approval: %v\n", err)
+		}
 	}
 	var streams []struct {
 		Node  uint32
