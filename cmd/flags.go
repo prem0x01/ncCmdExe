@@ -63,8 +63,22 @@ var (
 
 	captureDisplay int    // server: --stream — which display index to capture
 	captureRegion  string // server: --stream — absolute region "X,Y,WxH", overrides --display
+	streamFallback bool   // server: --stream — allow noisy per-frame screenshots on Wayland
+	captureFPS     int    // server: --stream — frame-rate cap
+	captureQuality int    // server: --stream — JPEG quality 1-100
 	captureScale   int    // server: --stream — percent of native resolution, 0 = no scaling
 )
+
+// streamRate validates --fps and --quality.
+func streamRate(fps, quality int) error {
+	if fps < 1 || fps > stream.MaxFPS {
+		return fmt.Errorf("--fps must be between 1 and %d, got %d", stream.MaxFPS, fps)
+	}
+	if quality < 1 || quality > 100 {
+		return fmt.Errorf("--quality must be between 1 and 100, got %d", quality)
+	}
+	return nil
+}
 
 // ── root command ──────────────────────────────────────────────────────────────
 
@@ -278,6 +292,9 @@ func init() {
 	f.BoolVar(&streaming, "stream", false, "Stream screen (server) / view stream (client)")
 	f.IntVar(&captureDisplay, "display", 0, "Display index to capture for --stream (0-based; ignored if --region is set)")
 	f.StringVar(&captureRegion, "region", "", "Capture only this absolute region for --stream: X,Y,WxH (e.g. 0,0,1280x720)")
+	f.BoolVar(&streamFallback, "stream-fallback", false, "Wayland: if silent screen capture is unavailable, take per-frame screenshots (plays the shutter sound and flashes)")
+	f.IntVar(&captureFPS, "fps", stream.DefaultFPS, "Most frames per second to send for --stream (1-60)")
+	f.IntVar(&captureQuality, "quality", stream.DefaultQuality, "JPEG quality for --stream (1-100); lower uses less bandwidth")
 	f.IntVar(&captureScale, "scale", 0, "Downscale streamed frames to this percent of native resolution (1-100); 0 disables scaling")
 
 	// Remote shell
@@ -446,6 +463,11 @@ func handleActions(args []string) error {
 			if err != nil {
 				return err
 			}
+			if err := streamRate(captureFPS, captureQuality); err != nil {
+				return err
+			}
+			opts.FPS, opts.Quality = captureFPS, captureQuality
+			opts.AllowScreenshots = streamFallback
 			cfg.Capture = opts
 		}
 		core.NewServer(cfg).Start()

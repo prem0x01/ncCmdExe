@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -295,9 +296,29 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) bool {
 func (s *Server) streamScreen(ctx context.Context, conn net.Conn) {
 	fmt.Println(srvInfo.Render("Screen streaming → sending frames…"))
 
+	src, err := stream.NewSource(ctx, s.captureOpts)
+	if err != nil {
+		fmt.Println(srvWarn.Render(fmt.Sprintf("stream: %v", err)))
+		return
+	}
+	defer src.Close()
+	s.sendFrames(ctx, conn, src)
+}
+
+// sendFrames ships frames from src until the peer leaves, the source ends or
+// ctx is cancelled. The capture goroutine has stopped by the time it returns.
+func (s *Server) sendFrames(ctx context.Context, conn net.Conn, src stream.Source) {
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+
 	frameCh := make(chan []byte, 1)
 
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
+		defer close(frameCh)
 		errCount := 0
 		for {
 			select {
@@ -306,8 +327,15 @@ func (s *Server) streamScreen(ctx context.Context, conn net.Conn) {
 			default:
 			}
 
-			frame, err := stream.CaptureJPEG(s.captureOpts)
+			frame, err := src.Next(ctx)
 			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				if errors.Is(err, stream.ErrSourceEnded) {
+					fmt.Println(srvWarn.Render(fmt.Sprintf("stream: %v", err)))
+					return
+				}
 				errCount++
 				sleep := time.Duration(float64(50*time.Millisecond) * math.Pow(2, float64(errCount-1)))
 				if sleep > 2*time.Second {
@@ -316,7 +344,10 @@ func (s *Server) streamScreen(ctx context.Context, conn net.Conn) {
 				if errCount == 1 {
 					fmt.Println(srvWarn.Render(fmt.Sprintf("capture: %v", err)))
 				}
-				time.Sleep(sleep)
+				select {
+				case <-time.After(sleep):
+				case <-ctx.Done():
+				}
 				continue
 			}
 			errCount = 0
@@ -337,7 +368,10 @@ func (s *Server) streamScreen(ctx context.Context, conn net.Conn) {
 		select {
 		case <-ctx.Done():
 			return
-		case frame := <-frameCh:
+		case frame, ok := <-frameCh:
+			if !ok {
+				return
+			}
 			if err := protocol.SendPacket(conn, protocol.MsgFrame, frame); err != nil {
 				fmt.Println(srvInfo.Render("Stream client disconnected."))
 				return

@@ -12,10 +12,15 @@ import (
 	"github.com/prem0x01/ncCmdExe/pkg/utils"
 )
 
-// Quality is the JPEG quality used when encoding frames (1-100).
-// Lower values produce smaller frames (less bandwidth) at the cost of detail.
-// 60 is a good balance for screen streaming.
-var Quality = 60
+const (
+	// DefaultQuality is the JPEG quality (1-100) used when none is set. Lower
+	// values give smaller frames at the cost of detail.
+	DefaultQuality = 60
+	// DefaultFPS is the frame-rate cap used when none is set.
+	DefaultFPS = 15
+	// MaxFPS is the highest accepted frame-rate cap.
+	MaxFPS = 60
+)
 
 // bufPool recycles encode buffers to avoid per-frame heap allocations.
 var bufPool = sync.Pool{
@@ -29,6 +34,27 @@ type CaptureOptions struct {
 	Display int              // display index to capture; ignored if Region is set
 	Region  *image.Rectangle // absolute virtual-screen rect; overrides Display when set
 	Scale   int              // percent of native resolution, e.g. 50; 0 or 100 means no scaling
+
+	FPS     int // most frames per second to deliver; 0 means DefaultFPS
+	Quality int // JPEG quality 1-100; 0 means DefaultQuality
+
+	// AllowScreenshots lets Wayland sessions fall back to per-frame
+	// screenshots (shutter sound and flash) when silent capture is unavailable.
+	AllowScreenshots bool
+}
+
+func (o CaptureOptions) fps() int {
+	if o.FPS <= 0 {
+		return DefaultFPS
+	}
+	return min(o.FPS, MaxFPS)
+}
+
+func (o CaptureOptions) quality() int {
+	if o.Quality <= 0 {
+		return DefaultQuality
+	}
+	return min(o.Quality, 100)
 }
 
 // MaxRegionDim caps a single Region dimension (width or height). Without
@@ -91,7 +117,7 @@ func CaptureJPEG(opts CaptureOptions) ([]byte, error) {
 	buf.Reset()
 	defer bufPool.Put(buf)
 
-	if err := jpeg.Encode(buf, img, &jpeg.Options{Quality: Quality}); err != nil {
+	if err := jpeg.Encode(buf, img, &jpeg.Options{Quality: opts.quality()}); err != nil {
 		return nil, fmt.Errorf("encode: %w", err)
 	}
 
