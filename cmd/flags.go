@@ -56,6 +56,12 @@ var (
 	uploadFile                            string // client: upload this file after connecting
 	recvFile                              bool   // client: receive a file from server
 
+	idleSecs   int  // -w
+	ipv4, ipv6 bool // -4, -6
+	unixSock   bool // -U
+	proxyAddr  string
+	proxyProto string
+
 	bindAddr string
 	useTLS   bool
 	certFile string
@@ -144,6 +150,14 @@ var rootCmd = &cobra.Command{
 		cmd.SilenceUsage = true
 		portSetExplicitly = cmd.Flags().Changed("port")
 		portsSetExplicitly = cmd.Flags().Changed("ports")
+		if cmd.Flags().Changed("wait") {
+			if idleSecs < 1 {
+				return fmt.Errorf("--wait must be at least 1 second")
+			}
+			if !cmd.Flags().Changed("timeout") {
+				timeout = idleSecs
+			}
+		}
 		args, err := netcatArgs(args)
 		if err != nil {
 			return err
@@ -170,7 +184,8 @@ var rootCmd = &cobra.Command{
 func computeNoAction() bool {
 	return !listen && !scan && execute == "" && !shell && !streaming && !execMode && !ttyMode &&
 		uploadFile == "" && !recvFile &&
-		!useTLS && pskFlag == "" && pinFlag == "" && certFile == "" && retries == 0 && !zeroIO && forwardSp == ""
+		!useTLS && pskFlag == "" && pinFlag == "" && certFile == "" && retries == 0 && !zeroIO && forwardSp == "" &&
+		idleSecs == 0 && !ipv4 && !ipv6 && !unixSock && proxyAddr == ""
 }
 
 // resolveTarget picks the connection target: the positional arg takes
@@ -275,6 +290,12 @@ func init() {
 	f.IntVarP(&port, "port", "p", 4444, "Port number")
 	f.StringVarP(&host, "host", "H", "", "Host address (alternative to positional arg)")
 	f.BoolVarP(&udp, "udp", "u", false, "Use UDP instead of TCP")
+	f.BoolVarP(&ipv4, "ipv4", "4", false, "Use IPv4 only")
+	f.BoolVarP(&ipv6, "ipv6", "6", false, "Use IPv6 only")
+	f.BoolVarP(&unixSock, "unix", "U", false, "Use a Unix socket: give its path instead of a host and port")
+	f.StringVarP(&proxyAddr, "proxy", "x", "", "Connect through this proxy: address[:port]")
+	f.StringVarP(&proxyProto, "proxy-type", "X", core.ProxySOCKS5, "Kind of --proxy: 5 (SOCKS5) or connect (HTTP)")
+	f.IntVarP(&idleSecs, "wait", "w", 0, "Plain relay: end the session after this many seconds without traffic; also the connection timeout unless -t is given (nc -w)")
 	f.IntVarP(&timeout, "timeout", "t", 5, "Connection / scan timeout in seconds")
 	f.BoolVarP(&keepAlive, "keep-alive", "k", false, "Enable TCP keep-alive")
 	f.IntVar(&retries, "retry", 0, "Client: retry a failed connect this many times with exponential backoff")
@@ -344,6 +365,12 @@ func Main() int {
 // "-l ADDRESS PORT", and returns the arguments with the port taken out. With
 // -z and -S the port may be a list or range.
 func netcatArgs(args []string) ([]string, error) {
+	if unixSock {
+		if len(args) != 1 || portSetExplicitly {
+			return nil, fmt.Errorf("--unix needs exactly one argument, the path of the socket")
+		}
+		return args, nil
+	}
 	if len(args) > 2 {
 		return nil, fmt.Errorf("too many arguments: %s (expected at most HOST PORT)", strings.Join(args, " "))
 	}
@@ -450,6 +477,21 @@ func securityFromFlags() (core.Security, error) {
 	return sec, nil
 }
 
+// ipFamily turns -4 and -6 into the suffix Go's network names use.
+func ipFamily() (string, error) {
+	switch {
+	case ipv4 && ipv6:
+		return "", fmt.Errorf("-4 and -6 contradict each other")
+	case ipv6 && scanRange != "":
+		return "", fmt.Errorf("--range takes IPv4 addresses; drop -6")
+	case ipv4:
+		return "4", nil
+	case ipv6:
+		return "6", nil
+	}
+	return "", nil
+}
+
 // selectMode turns the mode flags into a single core.Mode and rejects
 // combinations that would otherwise silently pick one.
 func selectMode() (core.Mode, error) {
@@ -510,6 +552,31 @@ func handleActions(args []string) error {
 		return fmt.Errorf("--scan cannot be combined with --listen or a mode flag")
 	}
 
+	family, err := ipFamily()
+	if err != nil {
+		return err
+	}
+	var proxy core.Proxy
+	if proxyAddr != "" {
+		if listen || scan || zeroIO || udp || unixSock || forwardSp != "" {
+			return fmt.Errorf("--proxy is for connecting over TCP; it cannot be combined with --listen, --scan, --zero-io, --udp, --unix or --forward")
+		}
+		if proxy, err = core.ParseProxy(proxyProto, proxyAddr); err != nil {
+			return err
+		}
+	}
+	unixPath := ""
+	if unixSock {
+		if scan || zeroIO || udp || forwardSp != "" || sec.Bind != "" || family != "" {
+			return fmt.Errorf("--unix cannot be combined with --scan, --zero-io, --udp, --forward, --bind, -4 or -6")
+		}
+		unixPath = target
+	}
+	if idleSecs > 0 && (mode != core.ModeRelay || scan || forwardSp != "" || uploadFile != "") {
+		return fmt.Errorf("--wait only applies to a plain relay (and to -z, as its timeout)")
+	}
+	idle := time.Duration(idleSecs) * time.Second
+
 	if forwardSp != "" {
 		if listen || scan || zeroIO || mode != core.ModeRelay || udp {
 			return fmt.Errorf("--forward cannot be combined with --listen, --scan, --zero-io, --udp or a mode flag")
@@ -517,16 +584,17 @@ func handleActions(args []string) error {
 		if useTLS || pskFlag != "" || pinFlag != "" {
 			return fmt.Errorf("--forward relays plain TCP; --tls/--psk/--pin are not supported with it")
 		}
-		return runForward(forwardSp, sec.Bind)
+		return runForward(forwardSp, sec.Bind, family)
 	}
 
 	if zeroIO {
-		return runZeroIO(target, listen, scan, mode)
+		return runZeroIO(target, family, listen, scan, mode)
 	}
 
 	switch {
 	case listen:
-		cfg := core.ServerConfig{Port: port, UDP: udp, KeepAlive: keepAlive, Once: onceFlag || singleSession(mode), MaxConns: maxConns, Mode: mode, Command: execute, Security: sec, ShutdownNow: shutdownNow}
+		cfg := core.ServerConfig{Port: port, UDP: udp, KeepAlive: keepAlive, Once: onceFlag || singleSession(mode), MaxConns: maxConns, Mode: mode, Command: execute, Security: sec, ShutdownNow: shutdownNow,
+			Idle: idle, Family: family, UnixPath: unixPath}
 		if mode == core.ModeStream {
 			opts, err := prepareStreamOptions(captureDisplay, captureRegion, captureScale, utils.ActiveDisplayCount())
 			if err != nil {
@@ -555,6 +623,7 @@ func handleActions(args []string) error {
 			Version:      version,
 			MaxWorkers:   workers,
 			OutputFormat: format,
+			Family:       family,
 		})
 		var out any
 		switch {
@@ -583,6 +652,7 @@ func handleActions(args []string) error {
 		err := core.NewClient(core.ClientConfig{
 			Host: target, Port: port, UDP: udp, Timeout: timeout, KeepAlive: keepAlive, Retries: retries,
 			Mode: mode, SendFile: uploadFile, RecvFile: recvFile, Security: sec, ShutdownNow: shutdownNow,
+			Idle: idle, Family: family, UnixPath: unixPath, Proxy: proxy,
 		}).Connect()
 		if err != nil {
 			return errReported
@@ -628,12 +698,13 @@ func parseSize(s string) (uint64, error) {
 
 // runForward implements -L: listen locally and relay each connection to the
 // target until interrupted.
-func runForward(spec, bind string) error {
+func runForward(spec, bind, family string) error {
 	cfg, err := core.ParseForward(spec, bind)
 	if err != nil {
 		return err
 	}
 	cfg.MaxConns = maxConns
+	cfg.Family = family
 	cfg.DialTimeout = time.Duration(timeout) * time.Second
 	cfg.Logf = func(format string, args ...any) {
 		if verbose {
@@ -652,7 +723,7 @@ func runForward(spec, bind string) error {
 
 // runZeroIO implements -z: probe ports, print the open ones, and exit non-zero
 // when none are open so it can be used in scripts.
-func runZeroIO(target string, listening, scanning bool, mode core.Mode) error {
+func runZeroIO(target, family string, listening, scanning bool, mode core.Mode) error {
 	if listening || scanning || mode != core.ModeRelay {
 		return fmt.Errorf("--zero-io cannot be combined with --listen, --scan or a mode flag")
 	}
@@ -670,6 +741,7 @@ func runZeroIO(target string, listening, scanning bool, mode core.Mode) error {
 		Timeout:        time.Duration(timeout) * time.Second,
 		MaxWorkers:     workers,
 		SKipHostDomain: true,
+		Family:         family,
 	})
 	open, err := sc.OpenPorts(target, ports)
 	if err != nil {

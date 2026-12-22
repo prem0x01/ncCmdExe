@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/prem0x01/ncCmdExe/internal/stream"
 )
@@ -49,6 +50,9 @@ type ServerConfig struct {
 	Capture   stream.CaptureOptions
 	// ShutdownNow: ModeRelay, tell the peer at once when stdin ends (-N).
 	ShutdownNow bool
+	Idle        time.Duration // ModeRelay: end a session after this much silence (-w)
+	Family      string        // "4" or "6" to allow only that IP version
+	UnixPath    string        // listen on this Unix socket instead of a port (-U)
 	Security    Security
 
 	// OnReady, if set, is called once the TCP listener is up, in place of the
@@ -69,5 +73,9 @@ type ClientConfig struct {
 	RecvFile  bool   // receive a file from the server
 	// ShutdownNow: ModeRelay, tell the peer at once when stdin ends (-N).
 	ShutdownNow bool
+	Idle        time.Duration // ModeRelay: end the session after this much silence (-w)
+	Family      string        // "4" or "6" to allow only that IP version
+	UnixPath    string        // connect to this Unix socket instead of Host:Port (-U)
+	Proxy       Proxy
 	Security    Security
 }

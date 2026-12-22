@@ -57,6 +57,7 @@ type Scanner struct {
 	rateLimit      time.Duration
 	retries        int
 	proxyURL       string
+	family         string
 }
 
 type ScannerConfig struct {
@@ -71,6 +72,7 @@ type ScannerConfig struct {
 	RateLimit      time.Duration
 	Retries        int
 	ProxyURL       string
+	Family         string // "4" or "6": only that IP version
 }
 
 func New(config ScannerConfig) *Scanner {
@@ -103,6 +105,7 @@ func New(config ScannerConfig) *Scanner {
 		rateLimit:      config.RateLimit,
 		retries:        config.Retries,
 		proxyURL:       config.ProxyURL,
+		family:         config.Family,
 	}
 }
 
@@ -360,7 +363,7 @@ func (s *Scanner) scanPorts(host string, ports []int) []ScanResult {
 // unreachable). rtt is always the measured elapsed time.
 func (s *Scanner) probePort(host string, port int) (state string, rtt time.Duration) {
 	start := time.Now()
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), s.timeout)
+	conn, err := net.DialTimeout("tcp"+s.family, net.JoinHostPort(host, strconv.Itoa(port)), s.timeout)
 	rtt = time.Since(start)
 	switch {
 	case err == nil:
@@ -529,7 +532,7 @@ func (s *Scanner) ScanLive(ctx context.Context, host, portRange string, onPort f
 }
 
 func (s *Scanner) detectVersion(host string, port int) string {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), s.timeout)
+	conn, err := net.DialTimeout("tcp"+s.family, net.JoinHostPort(host, strconv.Itoa(port)), s.timeout)
 	if err != nil {
 		return ""
 	}

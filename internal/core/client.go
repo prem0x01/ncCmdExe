@@ -62,6 +62,10 @@ type Client struct {
 	sendFile    string // local path to upload (empty = off)
 	recvFile    bool   // receive a file from server
 	shutdownNow bool
+	idle        time.Duration
+	family      string // "", "4" or "6"
+	unixPath    string
+	proxy       Proxy
 }
 
 // NewClient creates a Client from cfg.
@@ -79,6 +83,10 @@ func NewClient(cfg ClientConfig) *Client {
 		sendFile:    cfg.SendFile,
 		recvFile:    cfg.RecvFile,
 		shutdownNow: cfg.ShutdownNow,
+		idle:        cfg.Idle,
+		family:      cfg.Family,
+		unixPath:    cfg.UnixPath,
+		proxy:       cfg.Proxy,
 		sec:         cfg.Security,
 	}
 }
@@ -107,8 +115,16 @@ func (c *Client) Connect() error {
 	}
 
 	addr := net.JoinHostPort(c.host, strconv.Itoa(c.port))
-	dialer := &net.Dialer{Timeout: time.Duration(c.timeout) * time.Second}
-	conn, err := dialWithRetry(ctx, dialer, proto, addr, c.retries, func(attempt int, wait time.Duration, err error) {
+	network, via := proto+c.family, ""
+	direct := &net.Dialer{Timeout: time.Duration(c.timeout) * time.Second}
+	var dialer contextDialer = direct
+	switch {
+	case c.unixPath != "":
+		proto, network, addr = "unix", "unix", c.unixPath
+	case c.proxy.Addr != "":
+		dialer, via = &proxyDialer{proxy: c.proxy, d: direct}, "  via "+c.proxy.Addr
+	}
+	conn, err := dialWithRetry(ctx, dialer, network, addr, c.retries, func(attempt int, wait time.Duration, err error) {
 		status(cliInfo.Render(fmt.Sprintf("↻  %s: %v — retry %d/%d in %s", addr, err, attempt, c.retries, wait)))
 	})
 	if err != nil {
@@ -139,7 +155,7 @@ func (c *Client) Connect() error {
 		conn = secured
 	}
 
-	status(clientStyle.Render(fmt.Sprintf("✔  Connected to %s://%s", proto, addr)))
+	status(clientStyle.Render(fmt.Sprintf("✔  Connected to %s://%s%s", proto, addr, via)))
 
 	go func() { <-ctx.Done(); conn.Close() }()
 
@@ -155,7 +171,7 @@ func (c *Client) Connect() error {
 	case c.recvFile:
 		c.downloadFile(conn)
 	default:
-		relayStdio(ctx, conn, c.shutdownNow, time.Duration(c.timeout)*time.Second)
+		relayStdio(ctx, conn, c.shutdownNow, time.Duration(c.timeout)*time.Second, c.idle)
 	}
 	return nil
 }
@@ -679,7 +695,7 @@ const maxRetryWait = 30 * time.Second
 // dialWithRetry dials, retrying up to retries more times with a doubling wait
 // (1s, 2s, 4s, ... capped at maxRetryWait). It stops early if ctx is cancelled.
 // onRetry, if non-nil, is called before each wait.
-func dialWithRetry(ctx context.Context, d *net.Dialer, network, addr string, retries int, onRetry func(attempt int, wait time.Duration, err error)) (net.Conn, error) {
+func dialWithRetry(ctx context.Context, d contextDialer, network, addr string, retries int, onRetry func(attempt int, wait time.Duration, err error)) (net.Conn, error) {
 	wait := time.Second
 	for attempt := 0; ; attempt++ {
 		conn, err := d.DialContext(ctx, network, addr)
