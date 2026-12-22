@@ -376,3 +376,14 @@ func TestSecurityFromFlagsPSKFromEnv(t *testing.T) {
 		t.Errorf("PSK = %q, want env-psk-value", sec.PSK)
 	}
 }
+
+func TestStreamRate(t *testing.T) {
+	for _, tc := range []struct {
+		fps, quality int
+		ok           bool
+	}{{15, 60, true}, {1, 1, true}, {60, 100, true}, {0, 60, false}, {61, 60, false}, {15, 0, false}, {15, 101, false}} {
+		if err := streamRate(tc.fps, tc.quality); (err == nil) != tc.ok {
+			t.Errorf("streamRate(%d, %d) = %v, want ok=%v", tc.fps, tc.quality, err, tc.ok)
+		}
+	}
+}

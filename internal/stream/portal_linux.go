@@ -24,7 +24,6 @@ const (
 	castIface   = "org.freedesktop.portal.ScreenCast"
 	reqIface    = "org.freedesktop.portal.Request"
 	dialogLimit = 2 * time.Minute
-	maxFPS      = 15
 )
 
 // portalSource captures the screen through the xdg-desktop-portal ScreenCast
@@ -41,7 +40,7 @@ type portalSource struct {
 	mu      sync.Mutex
 	err     error
 	stderr  bytes.Buffer
-	last    time.Time // when Next last returned a frame
+	pace    pacer
 }
 
 func newPortalSource(ctx context.Context, opts CaptureOptions) (Source, error) {
@@ -53,7 +52,7 @@ func newPortalSource(ctx context.Context, opts CaptureOptions) (Source, error) {
 	if err != nil {
 		return nil, fmt.Errorf("session bus: %w", err)
 	}
-	p := &portalSource{opts: opts, conn: conn, frames: make(chan []byte, 1), done: make(chan struct{})}
+	p := &portalSource{opts: opts, conn: conn, pace: newPacer(opts.fps()), frames: make(chan []byte, 1), done: make(chan struct{})}
 	if err := p.open(ctx, gst); err != nil {
 		p.Close() //nolint:errcheck
 		return nil, err
@@ -169,7 +168,7 @@ func (p *portalSource) open(ctx context.Context, gst string) error {
 
 	pipeline := fmt.Sprintf(
 		"pipewiresrc fd=3 path=%d always-copy=true do-timestamp=true ! videorate drop-only=true ! video/x-raw,framerate=%d/1 ! videoconvert ! jpegenc quality=%d ! fdsink fd=1",
-		streams[0].Node, maxFPS, Quality)
+		streams[0].Node, p.opts.fps(), p.opts.quality())
 	p.cmd = exec.Command(gst, append([]string{"-q"}, strings.Fields(strings.ReplaceAll(pipeline, "!", " ! "))...)...)
 	p.cmd.ExtraFiles = []*os.File{pw}
 	p.cmd.Stderr = &lockedWriter{mu: &p.mu, b: &p.stderr}
@@ -249,16 +248,11 @@ func (p *portalSource) failure() error {
 
 func (p *portalSource) Next(ctx context.Context) ([]byte, error) {
 	// Belt and braces for sources that ignore the pipeline's rate cap: never
-	// deliver faster than maxFPS. Waiting here lets newer frames replace older
+	// deliver faster than --fps. Waiting here lets newer frames replace older
 	// ones, so what we return is always the freshest.
-	if wait := time.Until(p.last.Add(time.Second / maxFPS)); wait > 0 {
-		select {
-		case <-time.After(wait):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	if err := p.pace.wait(ctx); err != nil {
+		return nil, err
 	}
-	defer func() { p.last = time.Now() }()
 	select {
 	case f := <-p.frames:
 		return postProcess(f, p.opts)

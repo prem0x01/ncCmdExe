@@ -9,6 +9,7 @@ import (
 	"image/jpeg"
 	"io"
 	"testing"
+	"time"
 )
 
 func testJPEG(t *testing.T, w, h int) []byte {
@@ -96,5 +97,37 @@ func TestNewSourceWaylandWithoutPortalFailsLoudly(t *testing.T) {
 	_, err := NewSource(context.Background(), CaptureOptions{})
 	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("--stream-fallback")) {
 		t.Fatalf("want an error pointing at --stream-fallback, got %v", err)
+	}
+}
+
+func TestPacer(t *testing.T) {
+	p := newPacer(50) // 20ms apart
+	start := time.Now()
+	for i := 0; i < 6; i++ { // the first call is free
+		if err := p.wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if d := time.Since(start); d < 100*time.Millisecond {
+		t.Errorf("6 frames at 50 fps took %v, want at least 100ms", d)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := p.wait(ctx); err == nil {
+		t.Error("a cancelled context must stop the wait")
+	}
+}
+
+func TestQualityOptionChangesSize(t *testing.T) {
+	src := testJPEG(t, 400, 300)
+	size := func(q int) int {
+		out, err := postProcess(src, CaptureOptions{Scale: 50, Quality: q})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(out)
+	}
+	if lo, hi := size(20), size(90); lo >= hi {
+		t.Errorf("quality 20 gave %d bytes, quality 90 gave %d", lo, hi)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"image/jpeg"
 	"io"
 	"os"
+	"time"
 )
 
 // Source produces JPEG frames of the screen.
@@ -21,15 +22,40 @@ type Source interface {
 }
 
 // pollSource takes a fresh screenshot per frame (X11, Windows, macOS).
-type pollSource struct{ opts CaptureOptions }
+type pollSource struct {
+	opts CaptureOptions
+	pace pacer
+}
 
-func (p pollSource) Next(ctx context.Context) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
+// pacer spaces calls at least interval apart.
+type pacer struct {
+	interval time.Duration
+	last     time.Time
+}
+
+func newPacer(fps int) pacer { return pacer{interval: time.Second / time.Duration(fps)} }
+
+// wait blocks until the next frame is due or ctx ends.
+func (p *pacer) wait(ctx context.Context) error {
+	if d := time.Until(p.last.Add(p.interval)); d > 0 {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+		}
+	}
+	p.last = time.Now()
+	return ctx.Err()
+}
+
+func (p *pollSource) Next(ctx context.Context) ([]byte, error) {
+	if err := p.pace.wait(ctx); err != nil {
 		return nil, err
 	}
 	return CaptureJPEG(p.opts)
 }
-func (pollSource) Close() error { return nil }
+func (*pollSource) Close() error { return nil }
 
 // ErrNeedsSilentCapture is wrapped by NewSource when the session is Wayland and
 // the silent PipeWire capture cannot be used.
@@ -61,7 +87,7 @@ func NewSource(ctx context.Context, opts CaptureOptions) (Source, error) {
 			return nil, err
 		}
 	}
-	return pollSource{opts}, nil
+	return &pollSource{opts: opts, pace: newPacer(opts.fps())}, nil
 }
 
 // readJPEG reads one complete JPEG image from r. It walks the marker
@@ -199,7 +225,7 @@ func postProcess(frame []byte, opts CaptureOptions) ([]byte, error) {
 	draw.Draw(cropped, cropped.Bounds(), out, out.Bounds().Min, draw.Src)
 	scaled := scaleRGBA(cropped, opts.Scale)
 	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, scaled, &jpeg.Options{Quality: Quality}); err != nil {
+	if err := jpeg.Encode(&buf, scaled, &jpeg.Options{Quality: opts.quality()}); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

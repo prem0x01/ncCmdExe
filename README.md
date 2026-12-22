@@ -163,9 +163,16 @@ and the partial file removed.
 ./ncCmdExe 127.0.0.1 -p 4444 --stream
 ```
 
+Frames are capped at 15 per second and JPEG quality 60. To save bandwidth, lower
+them or shrink the picture:
+
+```bash
+./ncCmdExe -l -p 4444 --stream --fps 8 --quality 40 --scale 50
+```
+
 On a **Wayland** desktop the server captures through the screen-sharing portal
 and GStreamer (`gst-launch-1.0` with the PipeWire plugin), so it is silent: no
-shutter sound, no flash, about 15 frames per second. GNOME asks you once per
+shutter sound, no flash. GNOME asks you once per
 start to approve sharing a screen. If those pieces are missing, `--stream`
 stops with an explanation rather than taking noisy screenshots; pass
 `--stream-fallback` to accept them anyway. X11, Windows and macOS are unchanged.
