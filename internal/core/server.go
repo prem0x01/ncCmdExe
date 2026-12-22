@@ -27,11 +27,13 @@ import (
 
 // ── styles ────────────────────────────────────────────────────────────────────
 
+// The terminal's own colours (1 red, 2 green, 3 yellow, 6 cyan): its theme makes
+// them readable on whatever background it has.
 var (
-	serverStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#00FF00")).Bold(true)
-	srvInfo     = lipgloss.NewStyle().Foreground(lipgloss.Color("#87CEEB"))
-	srvWarn     = lipgloss.NewStyle().Foreground(lipgloss.Color("#FFA500")).Bold(true)
-	srvErr      = lipgloss.NewStyle().Foreground(lipgloss.Color("#FF5f56")).Bold(true)
+	serverStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Bold(true)
+	srvInfo     = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
+	srvWarn     = lipgloss.NewStyle().Foreground(lipgloss.Color("3")).Bold(true)
+	srvErr      = lipgloss.NewStyle().Foreground(lipgloss.Color("1")).Bold(true)
 )
 
 // ── Server ────────────────────────────────────────────────────────────────────
