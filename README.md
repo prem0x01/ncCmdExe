@@ -26,11 +26,11 @@ A modern, powerful tool for network interaction and debugging, written in Go —
 
 ## 🎬 See it in action
 
-One computer shares its terminal and gets an invite code. The other pastes the
-code and has a shell. Address, password, encryption and identity check are all
+Device A shares its terminal and gets an invite code. Device B pastes the code
+and has a shell on Device A. Address, password, encryption and identity check are all
 in the code.
 
-![Sharing a terminal on one computer and joining it from another with an invite code](./assets/demo.gif)
+![Device A shares its terminal, Device B joins with the invite code](./assets/demo.gif)
 
 | Start: three choices | Share: secure by default | Scan: open ports |
 |---|---|---|
