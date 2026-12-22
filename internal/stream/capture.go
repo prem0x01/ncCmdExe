@@ -29,6 +29,10 @@ type CaptureOptions struct {
 	Display int              // display index to capture; ignored if Region is set
 	Region  *image.Rectangle // absolute virtual-screen rect; overrides Display when set
 	Scale   int              // percent of native resolution, e.g. 50; 0 or 100 means no scaling
+
+	// AllowScreenshots lets Wayland sessions fall back to per-frame
+	// screenshots (shutter sound and flash) when silent capture is unavailable.
+	AllowScreenshots bool
 }
 
 // MaxRegionDim caps a single Region dimension (width or height). Without

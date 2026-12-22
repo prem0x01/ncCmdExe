@@ -163,6 +163,13 @@ and the partial file removed.
 ./ncCmdExe 127.0.0.1 -p 4444 --stream
 ```
 
+On a **Wayland** desktop the server captures through the screen-sharing portal
+and GStreamer (`gst-launch-1.0` with the PipeWire plugin), so it is silent: no
+shutter sound, no flash, about 15 frames per second. GNOME asks you once per
+start to approve sharing a screen. If those pieces are missing, `--stream`
+stops with an explanation rather than taking noisy screenshots; pass
+`--stream-fallback` to accept them anyway. X11, Windows and macOS are unchanged.
+
 ### No flags — TUI menu
 
 ```bash

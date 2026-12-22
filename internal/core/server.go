@@ -286,6 +286,13 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) bool {
 func (s *Server) streamScreen(ctx context.Context, conn net.Conn) {
 	fmt.Println(srvInfo.Render("Screen streaming → sending frames…"))
 
+	src, err := stream.NewSource(ctx, s.captureOpts)
+	if err != nil {
+		fmt.Println(srvWarn.Render(fmt.Sprintf("stream: %v", err)))
+		return
+	}
+	defer src.Close()
+
 	frameCh := make(chan []byte, 1)
 
 	go func() {
@@ -297,7 +304,7 @@ func (s *Server) streamScreen(ctx context.Context, conn net.Conn) {
 			default:
 			}
 
-			frame, err := stream.CaptureJPEG(s.captureOpts)
+			frame, err := src.Next(ctx)
 			if err != nil {
 				errCount++
 				sleep := time.Duration(float64(50*time.Millisecond) * math.Pow(2, float64(errCount-1)))

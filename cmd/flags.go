@@ -62,6 +62,7 @@ var (
 
 	captureDisplay int    // server: --stream — which display index to capture
 	captureRegion  string // server: --stream — absolute region "X,Y,WxH", overrides --display
+	streamFallback bool   // server: --stream — allow noisy per-frame screenshots on Wayland
 	captureScale   int    // server: --stream — percent of native resolution, 0 = no scaling
 )
 
@@ -277,6 +278,7 @@ func init() {
 	f.BoolVar(&streaming, "stream", false, "Stream screen (server) / view stream (client)")
 	f.IntVar(&captureDisplay, "display", 0, "Display index to capture for --stream (0-based; ignored if --region is set)")
 	f.StringVar(&captureRegion, "region", "", "Capture only this absolute region for --stream: X,Y,WxH (e.g. 0,0,1280x720)")
+	f.BoolVar(&streamFallback, "stream-fallback", false, "Wayland: if silent screen capture is unavailable, take per-frame screenshots (plays the shutter sound and flashes)")
 	f.IntVar(&captureScale, "scale", 0, "Downscale streamed frames to this percent of native resolution (1-100); 0 disables scaling")
 
 	// Remote shell
@@ -440,6 +442,7 @@ func handleActions(args []string) error {
 			if err != nil {
 				return err
 			}
+			opts.AllowScreenshots = streamFallback
 			cfg.Capture = opts
 		}
 		core.NewServer(cfg).Start()
