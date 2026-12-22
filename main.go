@@ -1,13 +1,9 @@
 package main
 
 import (
-	"log"
+	"os"
 
 	"github.com/prem0x01/ncCmdExe/cmd"
 )
 
-func main() {
-	if err := cmd.Execute(); err != nil {
-		log.Fatal(err)
-	}
-}
+func main() { os.Exit(cmd.Main()) }
