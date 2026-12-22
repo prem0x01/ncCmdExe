@@ -51,6 +51,7 @@ type Server struct {
 	sec         Security
 	tlsCfg      *tls.Config
 	guard       *authGuard // lockout after repeated PSK failures
+	onReady     func(fingerprint string)
 }
 
 // NewServer creates a Server from cfg.
@@ -68,6 +69,7 @@ func NewServer(cfg ServerConfig) *Server {
 		remoteShell: cfg.Mode == ModeTTY,
 		captureOpts: cfg.Capture,
 		sec:         cfg.Security,
+		onReady:     cfg.OnReady,
 		guard:       newAuthGuard(5, 5*time.Minute, 5*time.Minute),
 	}
 }
@@ -78,7 +80,7 @@ func (s *Server) Start() {
 	defer stop()
 
 	bind, defaulted := s.bindHost()
-	if defaulted {
+	if defaulted && s.onReady == nil {
 		fmt.Println(srvInfo.Render("Command-running mode: listening on loopback only. Use --bind <addr> (e.g. 0.0.0.0) to accept remote connections."))
 	}
 	addr := net.JoinHostPort(bind, strconv.Itoa(s.port))
@@ -87,14 +89,17 @@ func (s *Server) Start() {
 		return
 	}
 
+	fingerprint := ""
 	if s.sec.TLS {
 		cfg, fp, err := s.sec.serverTLSConfig()
 		if err != nil {
 			log.Fatalf("tls: %v", err)
 		}
-		s.tlsCfg = cfg
-		fmt.Println(srvInfo.Render("TLS enabled. Certificate SHA-256: " + fp))
-		fmt.Println(srvInfo.Render("Clients can verify it with --pin " + fp))
+		s.tlsCfg, fingerprint = cfg, fp
+		if s.onReady == nil {
+			fmt.Println(srvInfo.Render("TLS enabled. Certificate SHA-256: " + fp))
+			fmt.Println(srvInfo.Render("Clients can verify it with --pin " + fp))
+		}
 	}
 	if s.dangerousMode() && s.sec.PSK == "" {
 		fmt.Println(srvWarn.Render("WARNING: this mode gives the peer command execution and no --psk is set; anyone who can reach the port gets a shell."))
@@ -110,8 +115,12 @@ func (s *Server) Start() {
 	}
 	defer listener.Close()
 
-	fmt.Println(serverStyle.Render(fmt.Sprintf("Listening on tcp://%s  [%s]", addr, s.activeMode())))
-	fmt.Println(srvInfo.Render("Waiting for connections… Ctrl+C to stop."))
+	if s.onReady != nil {
+		s.onReady(fingerprint)
+	} else {
+		fmt.Println(serverStyle.Render(fmt.Sprintf("Listening on tcp://%s  [%s]", addr, s.activeMode())))
+		fmt.Println(srvInfo.Render("Waiting for connections… Ctrl+C to stop."))
+	}
 
 	go func() { <-ctx.Done(); listener.Close() }()
 

@@ -1,245 +1,260 @@
 package ui
 
 import (
+	"net"
+	"regexp"
 	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/prem0x01/ncCmdExe/internal/invite"
+	"github.com/prem0x01/ncCmdExe/internal/scanner"
 )
 
-func key(s string) tea.KeyMsg {
-	switch s {
-	case "enter":
-		return tea.KeyMsg{Type: tea.KeyEnter}
-	case "esc":
-		return tea.KeyMsg{Type: tea.KeyEsc}
-	case "down":
-		return tea.KeyMsg{Type: tea.KeyDown}
-	}
-	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)}
+var named = map[string]tea.KeyType{
+	"enter": tea.KeyEnter, "esc": tea.KeyEsc, "down": tea.KeyDown, "up": tea.KeyUp, "ctrl+u": tea.KeyCtrlU,
 }
 
-// press sends keys; a multi-character string that is not a named key is typed.
+// press sends keys; anything that is not a named key is typed.
 func press(m Model, keys ...string) Model {
 	for _, k := range keys {
-		var next tea.Model
-		switch k {
-		case "enter", "esc", "down":
-			next, _ = m.Update(key(k))
-		default:
-			for _, r := range k {
-				next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
-				m = next.(Model)
-			}
-			continue
+		msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}
+		if t, ok := named[k]; ok {
+			msg = tea.KeyMsg{Type: t}
 		}
+		next, _ := m.Update(msg)
 		m = next.(Model)
 	}
 	return m
 }
 
-func TestValidatePortList(t *testing.T) {
-	good := []string{"80", "22,80,443", "1-1000", " 1 - 10 ", "1-65535"}
-	// " 1 - 10 " has spaces around the dash: documented as unsupported below
-	for _, s := range []string{"80", "22,80,443", "1-1000", "1-65535"} {
-		if err := validatePortList(s); err != nil {
-			t.Errorf("validatePortList(%q) = %v, want nil", s, err)
-		}
-	}
-	_ = good
-	for _, s := range []string{"", "0", "70000", "a", "10-5", "80,", ",80", "1-", "-5"} {
-		if err := validatePortList(s); err == nil {
-			t.Errorf("validatePortList(%q) accepted, want error", s)
-		}
-	}
+func newTest(t *testing.T) Model {
+	t.Setenv("NCCMDEXE_NO_ANIM", "1")
+	return NewModel()
 }
 
-func TestStepsPerMode(t *testing.T) {
-	for _, md := range modes {
-		st := stepsFor(md)
-		switch {
-		case md.scan:
-			if len(st) != 2 || st[1] != stepPorts {
-				t.Errorf("%s: scan steps = %v", md.kind, st)
-			}
-		case md.server && md.risky:
-			if st[len(st)-2] != stepWho || st[len(st)-1] != stepConfirm {
-				t.Errorf("%s: risky server must ask who may connect before confirming: %v", md.kind, st)
-			}
-		default:
-			for _, s := range st {
-				if s == stepWho {
-					t.Errorf("%s: only command-running servers ask who may connect", md.kind)
-				}
-			}
-		}
-		if !md.scan && st[len(st)-1] != stepConfirm {
-			t.Errorf("%s: last step must be confirm", md.kind)
-		}
-	}
-}
+func view(m Model) string { return ansi.Strip(m.View()) }
 
-func TestEveryModeHasUniqueHotkeyAndKind(t *testing.T) {
-	keys, kinds := map[string]bool{}, map[string]bool{}
-	for _, md := range modes {
-		if keys[md.key] || kinds[md.kind] {
-			t.Errorf("duplicate key/kind: %s %s", md.key, md.kind)
-		}
-		keys[md.key], kinds[md.kind] = true, true
+func TestShareIsSecureWithoutAskingAnything(t *testing.T) {
+	m := press(newTest(t), "enter", "enter", "enter") // share, terminal, another computer
+	if m.page != pgReview {
+		t.Fatalf("three Enters should reach review, at %v", m.page)
 	}
-}
-
-func TestRiskyServerFlow(t *testing.T) {
-	m := NewModel()
-	m = press(m, "2") // Share this machine's terminal
-	if m.screen != formScreen || m.mode().kind != "remote-shell-server" {
-		t.Fatalf("hotkey 2 did not open the form: screen=%v mode=%s", m.screen, m.mode().kind)
-	}
-	m = press(m, "abc", "enter")
-	if m.errMsg == "" || m.stepIdx != 0 {
-		t.Fatalf("a non-numeric port must be rejected with a message (step %d, err %q)", m.stepIdx, m.errMsg)
-	}
-	m = press(m, "esc") // back to menu, answers reset on next start
-	m = press(m, "2", "4444", "enter")
-	if m.curStep() != stepPassword {
-		t.Fatalf("step = %v, want password", m.curStep())
-	}
-	m = press(m, "s3cret", "enter")
-	if m.curStep() != stepEncrypt || !m.encrypt {
-		t.Fatalf("encryption should default to yes once a password is set (step %v, encrypt %v)", m.curStep(), m.encrypt)
+	if m.Action() != (Action{}) {
+		t.Error("nothing may run before the user starts it")
 	}
 	m = press(m, "enter")
-	if m.curStep() != stepWho || m.network {
-		t.Fatalf("risky server must default to 'only this computer' (step %v, network %v)", m.curStep(), m.network)
-	}
-	m = press(m, "enter")
-	if m.curStep() != stepConfirm {
-		t.Fatalf("step = %v, want confirm", m.curStep())
-	}
-	if cli := m.cliEquivalent(); cli != "ncCmdExe -l --tty -p 4444 --tls --psk <password>" {
-		t.Errorf("cliEquivalent = %q", cli)
-	}
-	if v := m.View(); strings.Contains(v, "s3cret") {
-		t.Error("the password must never be printed")
-	}
-	next, cmd := m.Update(key("enter"))
-	if cmd == nil {
-		t.Fatal("confirm should quit the TUI")
-	}
-	a := next.(Model).Action()
-	want := Action{Kind: "remote-shell-server", Port: 4444, PSK: "s3cret", TLS: true, Network: false}
-	if a != want {
-		t.Errorf("action = %+v, want %+v", a, want)
-	}
-}
-
-func TestNetworkChoiceWithoutPasswordWarns(t *testing.T) {
-	m := press(NewModel(), "4", "5555", "enter", "enter", "enter") // port, no password, encrypt default no
-	if m.curStep() != stepWho {
-		t.Fatalf("step = %v, want who", m.curStep())
-	}
-	m = press(m, "2")
-	if !m.network {
-		t.Fatal("pressing 2 should allow the network")
-	}
-	if !strings.Contains(m.View(), "No password is set") {
-		t.Error("choosing network access without a password must warn")
-	}
-	m = press(m, "enter")
-	if !strings.Contains(m.View(), "Anyone on the network can take control") {
-		t.Error("confirm screen must repeat the warning")
-	}
-	if cli := m.cliEquivalent(); !strings.Contains(cli, "--bind 0.0.0.0") {
-		t.Errorf("cli %q should include --bind 0.0.0.0", cli)
-	}
-}
-
-func TestClientFlowAndNonRiskyServer(t *testing.T) {
-	m := press(NewModel(), "3", "10.0.0.5:4444", "enter", "enter", "enter") // addr, no pw, encrypt no
-	if m.curStep() != stepConfirm {
-		t.Fatalf("client flow should end at confirm, at %v", m.curStep())
-	}
-	next, _ := m.Update(key("enter"))
-	a := next.(Model).Action()
-	if a.Kind != "exec-client" || a.Host != "10.0.0.5" || a.Port != 4444 || a.TLS || a.PSK != "" {
+	a := m.Action()
+	if !a.Share || a.Kind != KindTerminal || !a.Network || !a.TLS || a.Port == 0 {
 		t.Errorf("action = %+v", a)
 	}
-
-	// a screen-share host cannot run commands, so it is reachable from the network
-	m = press(NewModel(), "6", "4444", "enter", "enter", "enter")
-	next, _ = m.Update(key("enter"))
-	if a := next.(Model).Action(); a.Kind != "stream-send" || !a.Network {
-		t.Errorf("stream host action = %+v, want Network true", a)
+	if !regexp.MustCompile(`^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$`).MatchString(a.PSK) {
+		t.Errorf("generated password = %q", a.PSK)
+	}
+	if again := press(newTest(t), "enter", "enter", "enter", "enter").Action(); again.PSK == a.PSK {
+		t.Error("each share needs its own password")
 	}
 }
 
-func TestEscStepsBackThenToMenu(t *testing.T) {
-	m := press(NewModel(), "3", "h:1", "enter")
-	if m.stepIdx != 1 {
-		t.Fatalf("stepIdx = %d", m.stepIdx)
-	}
-	m = press(m, "esc")
-	if m.stepIdx != 0 || m.textInput.Value() != "h:1" {
-		t.Errorf("esc should go back and keep the answer (step %d, value %q)", m.stepIdx, m.textInput.Value())
-	}
-	m = press(m, "esc")
-	if m.screen != menuScreen {
-		t.Errorf("esc on the first step should return to the menu, screen=%v", m.screen)
+func TestShareLocalOnlyAndRaw(t *testing.T) {
+	a := press(newTest(t), "1", "4", "2", "enter").Action()
+	if a.Kind != KindRaw || a.Network || a.TLS || a.PSK != "" {
+		t.Errorf("raw, this computer only = %+v", a)
 	}
 }
 
-func TestScanFlowValidatesPorts(t *testing.T) {
-	m := press(NewModel(), "9", "example.com", "enter")
-	if m.curStep() != stepPorts {
-		t.Fatalf("step = %v", m.curStep())
+func TestReviewSettings(t *testing.T) {
+	m := press(newTest(t), "1", "1", "1")
+	if strings.Contains(view(m), "Encryption ") {
+		t.Error("settings should be tucked away until asked for")
 	}
-	m = press(m, "99999", "enter")
-	if m.errMsg == "" || m.isLoading {
-		t.Fatalf("bad port list should show an error and not start a scan (err %q, loading %v)", m.errMsg, m.isLoading)
+	m = press(m, "2") // expand; the cursor lands on Port
+	m = press(m, "enter", "ctrl+u", "70000", "enter")
+	if m.page != pgEdit || m.errMsg == "" {
+		t.Fatalf("bad port accepted: page %v err %q", m.page, m.errMsg)
+	}
+	m = press(m, "ctrl+u", "5555", "enter")
+	m = press(m, "3", "ctrl+u", "enter") // empty password
+	m = press(m, "4")                    // encryption off
+	if m.page != pgReview || m.act.Port != 5555 || m.act.PSK != "" || m.act.TLS {
+		t.Fatalf("page %v act %+v", m.page, m.act)
+	}
+	if v := view(m); !strings.Contains(v, "anyone on the network can get in") || !strings.Contains(v, "Not encrypted") {
+		t.Errorf("an open terminal share must warn:\n%s", v)
 	}
 }
 
-func TestLateScanResultIsIgnoredAfterEsc(t *testing.T) {
-	m := NewModel()
-	m = press(m, "9", "example.com", "enter")
-	m.isLoading = true
-	m = press(m, "esc") // leave while "scanning"
-	next, _ := m.Update(scanResultMsg{})
-	if next.(Model).screen == resultScreen {
-		t.Error("a result arriving after the user left must not hijack the screen")
+func TestStartRefusesBusyPort(t *testing.T) {
+	l, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	m := press(newTest(t), "1", "1", "1")
+	m.act.Port = l.Addr().(*net.TCPAddr).Port
+	m = press(m, "enter")
+	if m.Action().Kind != "" || !strings.Contains(m.errMsg, "already in use") {
+		t.Errorf("action %+v err %q", m.Action(), m.errMsg)
 	}
 }
 
-func TestMenuNavigationAndViewsRender(t *testing.T) {
-	m := NewModel()
-	m = press(m, "down", "down")
-	if m.cursor != 2 {
-		t.Errorf("cursor = %d, want 2", m.cursor)
+func TestInviteAnswersEverything(t *testing.T) {
+	in := invite.Invite{Kind: KindCommands, Host: "10.0.0.5", Port: 4444, PSK: "s3cret", Pin: strings.Repeat("ab", 32)}
+	code, err := in.Encode()
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, size := range [][2]int{{120, 50}, {80, 24}, {40, 10}} {
-		next, _ := m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
-		v := next.(Model).View()
-		if v == "" || (size[1] >= 24 && !strings.Contains(v, "What do you want to do?")) {
-			t.Errorf("menu at %v did not render", size)
+	want := Action{Kind: KindCommands, Host: "10.0.0.5", Port: 4444, PSK: "s3cret", Pin: in.Pin, TLS: true}
+
+	m := press(newTest(t), "2", code[:30], "enter")
+	if m.page != pgTarget || m.errMsg == "" {
+		t.Fatalf("half a code must be explained: page %v err %q", m.page, m.errMsg)
+	}
+	m = press(m, "ctrl+u", code, "enter")
+	if v := view(m); m.page != pgReview || strings.Contains(v, "s3cret") {
+		t.Errorf("page %v; the password must not be shown to the joiner:\n%s", m.page, v)
+	}
+	if a := press(m, "enter").Action(); a != want {
+		t.Errorf("pasted: %+v, want %+v", a, want)
+	}
+	if a := press(newTest(t).WithTarget(code), "enter").Action(); a != want {
+		t.Errorf("as an argument: %+v, want %+v", a, want)
+	}
+}
+
+func TestConnectByAddress(t *testing.T) {
+	a := press(newTest(t), "2", "10.0.0.5", "enter", "1", "pw", "enter", "enter").Action()
+	if a != (Action{Kind: KindTerminal, Host: "10.0.0.5", Port: defaultPort, PSK: "pw", TLS: true}) {
+		t.Errorf("with password: %+v", a)
+	}
+	a = press(newTest(t), "2", "example.com:80", "enter", "4", "enter").Action()
+	if a != (Action{Kind: KindRaw, Host: "example.com", Port: 80}) {
+		t.Errorf("raw: %+v", a)
+	}
+}
+
+func TestResumeKeepsAnswers(t *testing.T) {
+	m := press(newTest(t), "2", "h:1", "enter", "1", "pw", "enter", "enter").Resume("The password was not accepted.")
+	if m.page != pgReview || m.Action().Kind != "" || !strings.Contains(view(m), "not accepted") {
+		t.Fatalf("page %v action %+v", m.page, m.Action())
+	}
+	if a := press(m, "enter").Action(); a.Host != "h" || a.PSK != "pw" {
+		t.Errorf("retry lost the answers: %+v", a)
+	}
+}
+
+func TestEscWalksBackHome(t *testing.T) {
+	m := press(newTest(t), "2", "h:1", "enter", "1", "pw", "enter", "2")
+	for _, want := range []page{pgSecret, pgKind, pgTarget, pgHome} {
+		if m = press(m, "esc"); m.page != want {
+			t.Fatalf("esc went to %v, want %v", m.page, want)
 		}
-		if lines := strings.Count(v, "\n") + 1; lines > size[1] && size[1] >= 10 {
-			t.Errorf("menu at %v is %d lines tall; it should scroll to fit", size, lines)
-		}
-	}
-	m = press(m, "?")
-	if m.screen != helpScreen || !strings.Contains(m.View(), "How ncCmdExe works") {
-		t.Error("? should open help")
-	}
-	m = press(m, "x")
-	if m.screen != menuScreen {
-		t.Error("any key should leave help")
 	}
 }
 
-func TestStateToConnectPrefills(t *testing.T) {
-	m := NewModel()
-	m.StateToConnect("example.com:80")
-	if m.screen != formScreen || m.mode().kind != "connect" || m.textInput.Value() != "example.com:80" {
-		t.Errorf("prefill failed: screen=%v mode=%s value=%q", m.screen, m.mode().kind, m.textInput.Value())
+func TestTypingQAndDigitsInTextFields(t *testing.T) {
+	if m := press(newTest(t), "2", "q", "1", "?"); m.page != pgTarget || m.input.Value() != "q1?" {
+		t.Errorf("page %v value %q", m.page, m.input.Value())
+	}
+}
+
+func TestScanFlow(t *testing.T) {
+	m := press(newTest(t), "3", "bad host", "enter")
+	if m.page != pgScanTarget || m.errMsg == "" {
+		t.Fatal("a host with a space must be rejected")
+	}
+	m = press(m, "ctrl+u", "192.168.1.1", "enter", "3", "99999", "enter")
+	if m.page != pgScanCustom || m.errMsg == "" {
+		t.Fatal("a bad port list must not start a scan")
+	}
+	m = press(m, "ctrl+u", "22, 80", "enter") // the returned scan command is not run
+	if m.page != pgScanning || m.scanPorts != "22,80" {
+		t.Fatalf("page %v ports %q", m.page, m.scanPorts)
+	}
+	rows := []scanner.ScanResult{{Port: 22, Service: "SSH", Version: "evil\x1b[2J\x07banner"}, {Port: 80, Service: "HTTP"}}
+	next, _ := m.Update(scanDoneMsg{m.scan, rows})
+	m = next.(Model)
+	if m.page != pgResults {
+		t.Fatalf("page %v", m.page)
+	}
+	if v := m.View(); strings.Contains(v, "\x1b[2J") || strings.Contains(v, "\x07") {
+		t.Error("a banner must not reach the terminal with control characters")
+	}
+	if a := press(m, "down", "enter", "enter").Action(); a != (Action{Kind: KindRaw, Host: "192.168.1.1", Port: 80}) {
+		t.Errorf("connect from results: %+v", a)
+	}
+}
+
+func TestLateScanResultIsIgnored(t *testing.T) {
+	m := press(newTest(t), "3", "h", "enter", "1")
+	old := m.scan
+	m = press(m, "esc")
+	if next, _ := m.Update(scanDoneMsg{old, nil}); next.(Model).page != pgScanPorts {
+		t.Error("a result arriving after the user left must not change the page")
+	}
+}
+
+func TestEveryPageFitsTheTerminal(t *testing.T) {
+	flows := map[string][]string{
+		"home": nil, "share": {"1"}, "reach": {"1", "1"}, "review": {"1", "1", "1"}, "settings": {"1", "2", "1", "2"},
+		"target": {"2"}, "kind": {"2", "h", "enter"}, "secret": {"2", "h", "enter", "1"}, "scan": {"3", "h", "enter"},
+		"scanning": {"3", "h", "enter", "1"}, "help": {"?"},
+	}
+	for name, keys := range flows {
+		for _, size := range [][2]int{{120, 50}, {80, 24}, {60, 16}, {40, 10}} {
+			next, _ := press(newTest(t), keys...).Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+			v := view(next.(Model))
+			lines := strings.Split(v, "\n")
+			if len(lines) > size[1] {
+				t.Errorf("%s at %v is %d lines tall", name, size, len(lines))
+			}
+			for _, l := range lines {
+				if ansi.StringWidth(l) > size[0] {
+					t.Errorf("%s at %v overflows: %q", name, size, l)
+				}
+			}
+			if m := next.(Model); m.options() != nil && !strings.Contains(v, "▌ ") {
+				t.Errorf("%s at %v hides the selected row", name, size)
+			}
+		}
+	}
+}
+
+func TestIntroCanBeSkippedByAKey(t *testing.T) {
+	t.Setenv("NCCMDEXE_NO_ANIM", "")
+	if m := press(NewModel(), "2"); m.page != pgTarget || m.frame < introTicks {
+		t.Errorf("a key during the intro must both skip it and count: page %v frame %d", m.page, m.frame)
+	}
+}
+
+func TestShareCardCodeWorks(t *testing.T) {
+	a := Action{Share: true, Kind: KindScreen, Port: 4444, PSK: "pw", TLS: true, Network: true}
+	fp := strings.Repeat("cd", 32)
+	for _, l := range strings.Split(ansi.Strip(shareCard(a, fp, "10.0.0.9", true)), "\n") {
+		if invite.Looks(l) {
+			in, err := invite.Decode(l)
+			if err != nil || in != (invite.Invite{Kind: KindScreen, Host: "10.0.0.9", Port: 4444, PSK: "pw", Pin: fp}) {
+				t.Errorf("decoded %+v, %v", in, err)
+			}
+			return
+		}
+	}
+	t.Error("no invite code on the card")
+}
+
+func TestParseTarget(t *testing.T) {
+	for in, want := range map[string]string{
+		"example.com": "example.com:4444", "h:80": "h:80", "::1": "[::1]:4444", "[::1]:80": "[::1]:80", " 10.0.0.1:1 ": "10.0.0.1:1",
+	} {
+		h, p, err := parseTarget(in)
+		if err != nil || joinHostPort(h, p) != want {
+			t.Errorf("parseTarget(%q) = %s, %v; want %s", in, joinHostPort(h, p), err, want)
+		}
+	}
+	for _, in := range []string{"", ":80", "h:", "h:0", "two words", "x\x1b[2J:80"} {
+		if _, _, err := parseTarget(in); err == nil {
+			t.Errorf("parseTarget(%q) accepted", in)
+		}
 	}
 }

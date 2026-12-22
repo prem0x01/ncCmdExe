@@ -48,6 +48,10 @@ type ServerConfig struct {
 	Command   string // ModeExecute: the command to run
 	Capture   stream.CaptureOptions
 	Security  Security
+
+	// OnReady, if set, is called once the TCP listener is up, in place of the
+	// default start-up messages. fingerprint is "" without TLS.
+	OnReady func(fingerprint string)
 }
 
 // ClientConfig configures an outgoing connection.

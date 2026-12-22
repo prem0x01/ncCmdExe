@@ -93,8 +93,10 @@ func (c *Client) TestConnection() error {
 	return nil
 }
 
-// Connect establishes the connection and blocks until closed or Ctrl+C.
-func (c *Client) Connect() {
+// Connect establishes the connection and blocks until closed or Ctrl+C. The
+// error (already printed) says why no session was set up; it is nil once a
+// session has started, however that session ends.
+func (c *Client) Connect() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -110,7 +112,10 @@ func (c *Client) Connect() {
 	})
 	if err != nil {
 		fmt.Println(cliErr.Render(fmt.Sprintf("✗  %s: %v", addr, err)))
-		return
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
 	}
 	defer conn.Close()
 
@@ -128,7 +133,7 @@ func (c *Client) Connect() {
 		})
 		if err != nil {
 			fmt.Println(cliErr.Render(fmt.Sprintf("✗  %s: %v", addr, err)))
-			return
+			return err
 		}
 		conn = secured
 	}
@@ -151,6 +156,7 @@ func (c *Client) Connect() {
 	default:
 		c.relay(ctx, conn)
 	}
+	return nil
 }
 
 // ── relay ─────────────────────────────────────────────────────────────────────
